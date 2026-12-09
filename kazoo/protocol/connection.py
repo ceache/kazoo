@@ -550,11 +550,7 @@ class ConnectionHandler:
 
         # Determine if its an exists request and a no node error
         exists_error = (
-            # NoNodeError does actually have a code. It's added by a decorator,
-            # which could possibly be better done via inheritance but this is
-            # less invasive to the existing code.
-            header.err == NoNodeError.code  # type: ignore[attr-defined]
-            and request.type == Exists.type
+            header.err == NoNodeError.code and request.type == Exists.type
         )
 
         # Set the exception if its not an exists error
