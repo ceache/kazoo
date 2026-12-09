@@ -24,6 +24,7 @@ from kazoo.exceptions import (
     KazooException,
     NodeExistsError,
     NoNodeError,
+    ReplyTooLargeError,
     SessionExpiredError,
     WriterNotClosedException,
 )
@@ -1083,7 +1084,7 @@ class KazooClient:
                     break
                 total += len(chunk)
                 if total > self._MAX_COMMAND_RESPONSE_BYTES:
-                    raise KazooException(
+                    raise ReplyTooLargeError(
                         "Command response exceeds maximum size "
                         f"({self._MAX_COMMAND_RESPONSE_BYTES} bytes)"
                     )
