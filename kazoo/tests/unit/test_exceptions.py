@@ -34,3 +34,33 @@ class TestExceptions:
         exc = module.EXCEPTIONS[-101]()
         assert type(exc) is module.NoNodeError
         assert exc.args == ()
+
+    def test_zookeeper_error_base_code_default(self) -> None:
+        module = self._get()
+        assert module.ZookeeperError.code is None
+        assert module.ZookeeperError().code is None
+        assert module.NoNodeError.code == -101
+        assert module.NoNodeError().code == -101
+
+    def test_error_for_code_known_and_unknown(self) -> None:
+        module = self._get()
+        err = module._error_for_code(-101)
+        assert type(err) is module.NoNodeError
+
+        unknown = module._error_for_code(99999)
+        assert type(unknown) is module.SystemZookeeperError
+        assert str(unknown) == "Unknown error code: 99999"
+        assert 99999 not in module.EXCEPTIONS
+
+    def test_invalid_state_transition_error_pickle_roundtrip(self) -> None:
+        import pickle
+
+        module = self._get()
+        err = module.InvalidStateTransitionError(
+            "Connected", "UnexpectedEvent"
+        )
+        restored = pickle.loads(pickle.dumps(err))
+        assert isinstance(restored, module.InvalidStateTransitionError)
+        assert restored.state == "Connected"
+        assert restored.event == "UnexpectedEvent"
+        assert str(restored) == str(err)
