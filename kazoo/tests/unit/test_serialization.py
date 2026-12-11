@@ -4,10 +4,13 @@ import struct
 
 import pytest
 
-from kazoo.exceptions import ZookeeperError
+from kazoo.exceptions import (
+    MarshallingError,
+    ZookeeperError,
+)
 from kazoo.protocol import serialization
 from kazoo.protocol.states import ZnodeStat
-from kazoo.security import ACL, Id
+from kazoo.security import ACL, Id, Permissions
 
 _int_struct = struct.Struct("!i")
 _int_int_struct = struct.Struct("!ii")
@@ -41,24 +44,22 @@ def _make_acl_list() -> list[ACL]:
 
 
 class TestUtils:
-    @pytest.mark.parametrize(
-        ("s",),
-        [
-            pytest.param("hello-\u03c0", id="non_empty_string"),
-            pytest.param(None, id="none_value"),
-        ],
-    )
-    def test_write_read_string_roundtrip(self, s: str | None) -> None:
-        b = serialization.write_string(s)
-        decoded, offset = serialization.read_string(b, 0)
-        assert decoded == s
-        assert offset == len(b)
+    def test_write_read_required_string_roundtrip(self) -> None:
+        buf = bytearray()
+        serialization._write_string_into(buf, "hello-\u03c0")
+        decoded, offset = serialization._read_required_string(buf, 0)
+        assert decoded == "hello-\u03c0"
+        assert offset == len(buf)
 
-    def test_write_read_empty_string_roundtrip(self) -> None:
-        b = serialization.write_string("")
-        decoded, offset = serialization.read_string(b, 0)
-        assert offset == len(b)
-        assert decoded is None
+    def test_write_empty_or_none_string_encodes_neg_one(self) -> None:
+        b_none = bytearray()
+        serialization._write_string_into(b_none, None)
+        b_empty = bytearray()
+        serialization._write_string_into(b_empty, "")
+        assert bytes(b_none) == _int_struct.pack(-1)
+        assert bytes(b_empty) == _int_struct.pack(-1)
+        with pytest.raises(MarshallingError, match="Invalid string length"):
+            serialization._read_required_string(_int_struct.pack(-1), 0)
 
     @pytest.mark.parametrize(
         ("data",),
@@ -69,10 +70,11 @@ class TestUtils:
         ],
     )
     def test_write_read_buffer_roundtrip(self, data: bytes | None) -> None:
-        b = serialization.write_buffer(data)
-        decoded, offset = serialization.read_buffer(b, 0)
+        buf = bytearray()
+        serialization._write_buffer_into(buf, data)
+        decoded, offset = serialization._read_buffer(buf, 0)
         assert decoded == data
-        assert offset == len(b)
+        assert offset == len(buf)
 
     def test_read_acl(self) -> None:
         perms = 7
@@ -81,14 +83,46 @@ class TestUtils:
         # build bytes: perms + scheme + id
         b = (
             serialization.int_struct.pack(perms)
-            + serialization.write_string(scheme)
-            + serialization.write_string(idv)
+            + _write_string(scheme)
+            + _write_string(idv)
         )
-        acl_obj, offset = serialization.read_acl(b, 0)
+        acl_obj, offset = serialization._read_acl(b, 0)
+        assert isinstance(acl_obj.perms, Permissions)
         assert acl_obj.perms == perms
         assert acl_obj.id.scheme == scheme
         assert acl_obj.id.id == idv
         assert offset == len(b)
+
+    def test_read_acl_rejects_negative_perms(self) -> None:
+        bad = (
+            serialization.int_struct.pack(-1)
+            + _write_string("world")
+            + _write_string("anyone")
+        )
+        with pytest.raises(MarshallingError, match="Invalid ACL permissions"):
+            serialization._read_acl(bad, 0)
+
+    def test_read_required_string_rejects_truncated_payload(self) -> None:
+        raw = _int_struct.pack(10) + b"abc"
+        for buf in (raw, memoryview(raw)):
+            with pytest.raises(MarshallingError, match="Truncated string"):
+                serialization._read_required_string(buf, 0)
+        prefixed = b"xx" + _int_struct.pack(4) + b"ab"
+        with pytest.raises(MarshallingError, match="Truncated string"):
+            serialization._read_required_string(prefixed, 2)
+
+    def test_read_buffer_rejects_truncated_payload(self) -> None:
+        raw = _int_struct.pack(10) + b"abc"
+        for buf in (raw, memoryview(raw)):
+            with pytest.raises(MarshallingError, match="Truncated buffer"):
+                serialization._read_buffer(buf, 0)
+        prefixed = b"xx" + _int_struct.pack(4) + b"ab"
+        with pytest.raises(MarshallingError, match="Truncated buffer"):
+            serialization._read_buffer(prefixed, 2)
+
+    def test_removed_unused_structs(self) -> None:
+        assert not hasattr(serialization, "bool_struct")
+        assert not hasattr(serialization, "watch_header_struct")
 
 
 class TestClose:
@@ -97,7 +131,11 @@ class TestClose:
 
     def test_serialize(self) -> None:
         assert serialization.Close.serialize() == b""
-        assert serialization.CloseInstance.serialize() == b""
+        assert serialization.Close().serialize() == b""
+        buf = bytearray(b"hdr")
+        serialization.Close._serialize_into(buf)
+        serialization.Close()._serialize_into(buf)
+        assert bytes(buf) == b"hdr"
 
 
 class TestPing:
@@ -106,7 +144,11 @@ class TestPing:
 
     def test_serialize(self) -> None:
         assert serialization.Ping.serialize() == b""
-        assert serialization.PingInstance.serialize() == b""
+        assert serialization.Ping().serialize() == b""
+        buf = bytearray(b"hdr")
+        serialization.Ping._serialize_into(buf)
+        serialization.Ping()._serialize_into(buf)
+        assert bytes(buf) == b"hdr"
 
 
 class TestConnect:
@@ -128,6 +170,31 @@ class TestConnect:
         assert decoded == serialization.Connect(1, 0, 3, 4, b"pwd", True)
         assert offset == len(data)
 
+    def test_deserialize_read_only_variants_and_validation(self) -> None:
+        base = _int_int_long_struct.pack(0, 3, 4) + _write_buffer(b"pwd")
+
+        decoded_absent, off_absent = serialization.Connect.deserialize(base, 0)
+        assert decoded_absent.read_only is False
+        assert off_absent == len(base)
+
+        decoded_false, off_false = serialization.Connect.deserialize(
+            memoryview(base + b"\x00"), 0
+        )
+        assert decoded_false.read_only is False
+        assert off_false == len(base) + 1
+
+        decoded_true, off_true = serialization.Connect.deserialize(
+            memoryview(base + b"\x01"), 0
+        )
+        assert decoded_true.read_only is True
+        assert off_true == len(base) + 1
+
+        for bad_byte in (b"\x02", b"\xff"):
+            with pytest.raises(
+                MarshallingError, match="Invalid Connect read_only flag"
+            ):
+                serialization.Connect.deserialize(base + bad_byte, 0)
+
 
 class TestCreate:
     def test_type(self) -> None:
@@ -146,9 +213,10 @@ class TestCreate:
         )
 
     def test_deserialize(self) -> None:
-        assert (
-            serialization.Create.deserialize(_write_string("/path"), 0)
-            == "/path"
+        body = _write_string("/path")
+        assert serialization.Create.deserialize(body, 0) == (
+            "/path",
+            len(body),
         )
 
 
@@ -161,7 +229,7 @@ class TestDelete:
         assert obj.serialize() == _write_string("/path") + _int_struct.pack(42)
 
     def test_deserialize(self) -> None:
-        assert serialization.Delete.deserialize(b"", 0) is True
+        assert serialization.Delete.deserialize(b"", 0) == (True, 0)
 
 
 class TestExists:
@@ -174,7 +242,10 @@ class TestExists:
 
     def test_deserialize(self) -> None:
         response = _stat_struct.pack(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
-        assert serialization.Exists.deserialize(response, 0) == _make_stat()
+        assert serialization.Exists.deserialize(response, 0) == (
+            _make_stat(),
+            len(response),
+        )
 
 
 class TestGetData:
@@ -189,9 +260,12 @@ class TestGetData:
         response = _write_buffer(b"data") + _stat_struct.pack(
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
         )
-        data, result_stat = serialization.GetData.deserialize(response, 0)
+        (data, result_stat), end = serialization.GetData.deserialize(
+            response, 0
+        )
         assert data == b"data"
         assert result_stat == _make_stat()
+        assert end == len(response)
 
 
 class TestSetData:
@@ -207,11 +281,10 @@ class TestSetData:
         )
 
     def test_deserialize(self) -> None:
-        result_stat = serialization.SetData.deserialize(
+        assert serialization.SetData.deserialize(
             _stat_struct.pack(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
             0,
-        )
-        assert result_stat == _make_stat()
+        ) == (_make_stat(), _stat_struct.size)
 
 
 class TestGetACL:
@@ -223,16 +296,17 @@ class TestGetACL:
         assert obj.serialize() == _write_string("/path")
 
     def test_deserialize(self) -> None:
-        acls, stat = serialization.GetACL.deserialize(
+        body = (
             _int_struct.pack(1)
             + _int_struct.pack(1)
             + _write_string("scheme")
             + _write_string("identifier")
-            + _stat_struct.pack(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
-            0,
+            + _stat_struct.pack(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
         )
+        (acls, stat), end = serialization.GetACL.deserialize(body, 0)
         assert acls == _make_acl_list()
         assert stat == _make_stat()
+        assert end == len(body)
 
 
 class TestSetACL:
@@ -251,11 +325,10 @@ class TestSetACL:
         )
 
     def test_deserialize(self) -> None:
-        result_stat = serialization.SetACL.deserialize(
+        assert serialization.SetACL.deserialize(
             _stat_struct.pack(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
             0,
-        )
-        assert result_stat == _make_stat()
+        ) == (_make_stat(), _stat_struct.size)
 
 
 class TestGetChildren:
@@ -267,11 +340,11 @@ class TestGetChildren:
         assert obj.serialize() == _write_string("/path") + b"\x00"
 
     def test_deserialize(self) -> None:
-        children = serialization.GetChildren.deserialize(
-            _int_struct.pack(2) + _write_string("a") + _write_string("b"),
-            0,
+        body = _int_struct.pack(2) + _write_string("a") + _write_string("b")
+        assert serialization.GetChildren.deserialize(body, 0) == (
+            ["a", "b"],
+            len(body),
         )
-        assert children == ["a", "b"]
 
 
 class TestSync:
@@ -283,10 +356,8 @@ class TestSync:
         assert obj.serialize() == _write_string("/path")
 
     def test_deserialize(self) -> None:
-        assert (
-            serialization.Sync.deserialize(_write_string("/path"), 0)
-            == "/path"
-        )
+        body = _write_string("/path")
+        assert serialization.Sync.deserialize(body, 0) == ("/path", len(body))
 
 
 class TestGetChildren2:
@@ -298,15 +369,16 @@ class TestGetChildren2:
         assert obj.serialize() == _write_string("/path") + b"\x00"
 
     def test_deserialize(self) -> None:
-        children, stat = serialization.GetChildren2.deserialize(
+        body = (
             _int_struct.pack(2)
             + _write_string("a")
             + _write_string("b")
-            + _stat_struct.pack(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
-            0,
+            + _stat_struct.pack(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
         )
+        (children, stat), end = serialization.GetChildren2.deserialize(body, 0)
         assert children == ["a", "b"]
         assert stat == _make_stat()
+        assert end == len(body)
 
 
 class TestCheckVersion:
@@ -331,13 +403,9 @@ class TestTransaction:
         )
         serialized = transaction.serialize()
         assert serialized.startswith(
-            serialization.MultiHeader(
-                serialization.Create.type, False, -1
-            ).serialize()
+            _multiheader_struct.pack(serialization.Create.type, 0, -1)
         )
-        assert serialized.endswith(
-            serialization.MultiHeader(-1, True, -1).serialize()
-        )
+        assert serialized.endswith(_multiheader_struct.pack(-1, 1, -1))
         assert _write_string("/path") in serialized
 
     def test_deserialize(self) -> None:
@@ -347,8 +415,10 @@ class TestTransaction:
             + _multiheader_struct.pack(serialization.Delete.type, 0, -1)
             + _multiheader_struct.pack(-1, 1, -1)
         )
-        result = serialization.Transaction.deserialize(response, 0)
-        assert result == ["/path", True]
+        assert serialization.Transaction.deserialize(response, 0) == (
+            ["/path", True],
+            len(response),
+        )
 
     def test_deserialize_all_types(self) -> None:
         response = (
@@ -362,7 +432,8 @@ class TestTransaction:
             + _int_struct.pack(-4)
             + _multiheader_struct.pack(-1, 1, -1)
         )
-        result = serialization.Transaction.deserialize(response, 0)
+        result, end = serialization.Transaction.deserialize(response, 0)
+        assert end == len(response)
         assert result[0] == "/path"
         assert result[1] is True
         assert result[2] == _make_stat()
@@ -403,13 +474,9 @@ class TestTransaction:
         )
         serialized = transaction.serialize()
         assert serialized.startswith(
-            serialization.MultiHeader(
-                serialization.CreateContainer.type, False, -1
-            ).serialize()
+            _multiheader_struct.pack(serialization.CreateContainer.type, 0, -1)
         )
-        assert serialized.endswith(
-            serialization.MultiHeader(-1, True, -1).serialize()
-        )
+        assert serialized.endswith(_multiheader_struct.pack(-1, 1, -1))
         assert _write_string("/cnt") in serialized
         assert _write_string("/ttl") in serialized
 
@@ -426,7 +493,8 @@ class TestTransaction:
             + _int_struct.pack(-6)
             + _multiheader_struct.pack(-1, 1, -1)
         )
-        result = serialization.Transaction.deserialize(response, 0)
+        result, end = serialization.Transaction.deserialize(response, 0)
+        assert end == len(response)
         assert result[0] == ("/cnt", _make_stat())
         assert result[1] == ("/ttl", _make_stat())
         assert isinstance(result[2], ZookeeperError)
@@ -470,11 +538,11 @@ class TestCreate2:
         )
 
     def test_deserialize(self) -> None:
-        path, stat = serialization.Create2.deserialize(
-            _write_string("/path")
-            + _stat_struct.pack(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
-            0,
+        body = _write_string("/path") + _stat_struct.pack(
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
         )
+        (path, stat), end = serialization.Create2.deserialize(body, 0)
+        assert end == len(body)
         assert path == "/path"
         assert stat == _make_stat()
 
@@ -493,11 +561,11 @@ class TestReconfig:
         )
 
     def test_deserialize(self) -> None:
-        data, stat = serialization.Reconfig.deserialize(
-            _write_buffer(b"config-data")
-            + _stat_struct.pack(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
-            0,
+        body = _write_buffer(b"config-data") + _stat_struct.pack(
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
         )
+        (data, stat), end = serialization.Reconfig.deserialize(body, 0)
+        assert end == len(body)
         assert data == b"config-data"
         assert stat == _make_stat()
 
@@ -533,11 +601,11 @@ class TestCreateContainer:
         )
 
     def test_deserialize(self) -> None:
-        path, stat = serialization.CreateContainer.deserialize(
-            _write_string("/cnt")
-            + _stat_struct.pack(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
-            0,
+        body = _write_string("/cnt") + _stat_struct.pack(
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
         )
+        (path, stat), end = serialization.CreateContainer.deserialize(body, 0)
+        assert end == len(body)
         assert path == "/cnt"
         assert stat == _make_stat()
 
@@ -575,11 +643,11 @@ class TestCreateTTL:
         )
 
     def test_deserialize(self) -> None:
-        path, stat = serialization.CreateTTL.deserialize(
-            _write_string("/ttl")
-            + _stat_struct.pack(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
-            0,
+        body = _write_string("/ttl") + _stat_struct.pack(
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
         )
+        (path, stat), end = serialization.CreateTTL.deserialize(body, 0)
+        assert end == len(body)
         assert path == "/ttl"
         assert stat == _make_stat()
 
@@ -613,39 +681,6 @@ class TestSASL:
         assert offset == len(_write_buffer(b"challenge"))
 
 
-class TestWatch:
-    def test_deserialize(self) -> None:
-        data = _int_int_struct.pack(1, 2) + _write_string("/path")
-        decoded, offset = serialization.Watch.deserialize(data, 0)
-        assert decoded.type == 1
-        assert decoded.state == 2
-        assert decoded.path == "/path"
-        assert offset == len(data)
-
-
-class TestReplyHeader:
-    def test_deserialize(self) -> None:
-        reply = serialization.ReplyHeader(1, 2, 3)
-        data = _reply_header_struct.pack(1, 2, 3)
-        decoded_reply, offset = serialization.ReplyHeader.deserialize(data, 0)
-        assert decoded_reply == reply
-        assert offset == len(data)
-
-
-class TestMultiHeader:
-    def test_serialize(self) -> None:
-        header = serialization.MultiHeader(1, True, 2)
-        assert header.serialize() == _multiheader_struct.pack(1, 1, 2)
-
-    def test_deserialize(self) -> None:
-        data = _multiheader_struct.pack(1, 1, 2)
-        decoded_multi, offset = serialization.MultiHeader.deserialize(data, 0)
-        assert decoded_multi.type == 1
-        assert decoded_multi.done is True
-        assert decoded_multi.err == 2
-        assert offset == len(data)
-
-
 class TestRemoveWatches:
     def test_type(self) -> None:
         assert serialization.RemoveWatches.type == 18
@@ -655,7 +690,7 @@ class TestRemoveWatches:
         assert obj.serialize() == _write_string("/path") + _int_struct.pack(3)
 
     def test_deserialize(self) -> None:
-        assert serialization.RemoveWatches.deserialize(b"", 0) is None
+        assert serialization.RemoveWatches.deserialize(b"", 0) == (None, 0)
 
 
 class TestAddWatch:
@@ -667,4 +702,7 @@ class TestAddWatch:
         assert obj.serialize() == _write_string("/path") + _int_struct.pack(1)
 
     def test_deserialize(self) -> None:
-        assert serialization.AddWatch.deserialize(b"", 0) is None
+        assert serialization.AddWatch.deserialize(_int_struct.pack(0), 0) == (
+            None,
+            4,
+        )

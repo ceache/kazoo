@@ -45,7 +45,7 @@ from kazoo.protocol.serialization import (
     AddWatch,
     Auth,
     CheckVersion,
-    CloseInstance,
+    Close,
     Create,
     Create2,
     CreateContainer,
@@ -1024,7 +1024,7 @@ class KazooClient:
             return
 
         self._stopped.set()
-        self._queue.append((CloseInstance, cast("IAsyncResult", None)))
+        self._queue.append((Close(), cast("IAsyncResult", None)))
         try:
             if self._connection._write_sock is not None:
                 self._connection._write_sock.send(b"\0")
