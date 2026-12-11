@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from kazoo.exceptions import KazooTimeoutError
 from kazoo.handlers.threading import AsyncResult, SequentialThreadingHandler
 from kazoo.handlers.utils import create_tcp_socket
 
@@ -37,9 +38,10 @@ class TestThreadingHandler:
 
     def test_exception_raising(self) -> None:
         h = self._makeOne()
+        assert not hasattr(h, "timeout_exception")
 
-        with pytest.raises(h.timeout_exception):
-            raise h.timeout_exception("This is a timeout")
+        with pytest.raises(KazooTimeoutError):
+            raise KazooTimeoutError("This is a timeout")
 
     def test_double_start_stop(self) -> None:
         h = self._makeOne()
@@ -145,12 +147,11 @@ class TestThreadingAsync:
     def test_get_with_nowait(self) -> None:
         mock_handler = Mock()
         async_result = self._makeOne(mock_handler)
-        timeout = self._makeHandler().timeout_exception
 
-        with pytest.raises(timeout):
+        with pytest.raises(KazooTimeoutError):
             async_result.get(block=False)
 
-        with pytest.raises(timeout):
+        with pytest.raises(KazooTimeoutError):
             async_result.get_nowait()
 
     def test_get_with_exception(self) -> None:

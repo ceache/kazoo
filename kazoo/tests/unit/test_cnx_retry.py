@@ -3,7 +3,7 @@ from unittest import mock
 import pytest
 
 from kazoo import retry
-from kazoo.handlers import threading
+from kazoo.exceptions import KazooTimeoutError
 from kazoo.protocol import connection, states
 
 
@@ -17,10 +17,7 @@ def test_retry_logic(mock_expand: mock.MagicMock) -> None:
     mock_client.hosts = [("a", 2181), ("b", 2181), ("c", 2181)]
     mock_client.use_ssl = False
     mock_client._stopped.is_set.return_value = False
-    mock_client.handler.timeout_exception = threading.KazooTimeoutError
-    mock_client.handler.create_connection.side_effect = (
-        threading.KazooTimeoutError()
-    )
+    mock_client.handler.create_connection.side_effect = KazooTimeoutError()
     test_retry = retry.KazooRetry(
         max_tries=6,
         delay=1.0,
@@ -114,10 +111,7 @@ def test_connect_timeout_decoupled_from_retry_delay(
     mock_client.hosts = [(f"h{i}", 2181) for i in range(num_hosts)]
     mock_client.use_ssl = False
     mock_client._stopped.is_set.return_value = False
-    mock_client.handler.timeout_exception = threading.KazooTimeoutError
-    mock_client.handler.create_connection.side_effect = (
-        threading.KazooTimeoutError()
-    )
+    mock_client.handler.create_connection.side_effect = KazooTimeoutError()
 
     test_retry = retry.KazooRetry(
         max_tries=0,

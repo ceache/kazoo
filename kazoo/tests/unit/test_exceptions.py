@@ -42,6 +42,18 @@ class TestExceptions:
         assert module.NoNodeError.code == -101
         assert module.NoNodeError().code == -101
 
+    def test_kazoo_timeout_error_hierarchy_and_no_handler_aliases(
+        self,
+    ) -> None:
+        from kazoo.handlers import threading as threading_handler
+
+        module = self._get()
+        assert issubclass(module.KazooTimeoutError, module.KazooException)
+        assert issubclass(module.KazooTimeoutError, TimeoutError)
+        assert str(module.KazooTimeoutError()) == ""
+        assert str(module.KazooTimeoutError("timed out")) == "timed out"
+        assert not hasattr(threading_handler, "KazooTimeoutError")
+
     def test_error_for_code_known_and_unknown(self) -> None:
         module = self._get()
         err = module._error_for_code(-101)

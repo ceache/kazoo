@@ -30,7 +30,6 @@ class TestConnectionAuthExceptions:
     def test_connect_attempt_sasl_exception(self) -> None:
         client = Mock()
         handler = Mock()
-        handler.timeout_exception = TimeoutError
         client.handler = handler
         client._state = KeeperState.CONNECTING
         client._session_timeout = 10_000
@@ -52,7 +51,6 @@ class TestConnectionAuthExceptions:
     def test_connect_attempt_session_closed_require_sasl(self) -> None:
         client = Mock()
         handler = Mock()
-        handler.timeout_exception = TimeoutError
         client.handler = handler
         client._state = KeeperState.CONNECTING
         client._session_timeout = 10_000
@@ -725,7 +723,6 @@ class TestRWServerSelection:
     ) -> None:
         client = Mock()
         handler = Mock()
-        handler.timeout_exception = TimeoutError
         sock = Mock()
         handler.select.return_value = ([sock], [], [])
         client.handler = handler
@@ -775,7 +772,6 @@ class TestRWServerSelection:
         client = Mock()
         client._stopped.is_set.return_value = False
         handler = Mock()
-        handler.timeout_exception = TimeoutError
         client.handler = handler
         client._state = KeeperState.CONNECTING
         client._session_timeout = 10_000

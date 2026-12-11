@@ -10,10 +10,12 @@ import selectors
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from enum import Enum, auto
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from typing_extensions import ParamSpec
 
+from kazoo.exceptions import KazooTimeoutError
 from kazoo.interfaces import FdLike, IAsyncResult
 
 if TYPE_CHECKING:
@@ -31,12 +33,14 @@ except ImportError:  # pragma: nocover
 
 log = logging.getLogger(__name__)
 
-# sentinel objects
-# Note: This needs to be a unique object that is not None, as None is used to
-# indicate a successful result in AsyncResult.
-# This should probably be an Enum, it would certainly be cleaner, but don't
-# want to change the code too much.
-_NONE = object()
+
+class _Unset(Enum):
+    """Sentinel distinguishing an unsettled AsyncResult from a None value."""
+
+    UNSET = auto()
+
+
+_UNSET: Literal[_Unset.UNSET] = _Unset.UNSET
 
 CallbackFunc = Callable[..., Any]
 
@@ -73,27 +77,28 @@ class AsyncResult(IAsyncResult):
         "_exception",
         "_condition",
         "_callbacks",
-        "_timeout_factory",
-        "value",
+        "_value",
     )
 
     def __init__(
         self,
         handler: Any,
         condition_factory: Callable[[], Any],
-        timeout_factory: Callable[[], Any],
     ) -> None:
         self._handler = handler
-        self._exception: object | Exception | None = _NONE
+        self._exception: Exception | Literal[_Unset.UNSET] | None = _UNSET
         self._condition = condition_factory()
         self._callbacks: list[CallbackFunc] | None = None
-        self._timeout_factory = timeout_factory
-        self.value: Any = None
+        self._value: Any = None
+
+    @property
+    def value(self) -> Any:
+        return self._value
 
     def ready(self) -> bool:
         """Return true if and only if it holds a value or an
         exception"""
-        return self._exception is not _NONE
+        return self._exception is not _UNSET
 
     def successful(self) -> bool:
         """Return true if and only if it is ready and holds a value"""
@@ -101,22 +106,22 @@ class AsyncResult(IAsyncResult):
 
     @property
     def exception(self) -> Exception | None:
-        if self._exception is not _NONE:
-            return self._exception  # type: ignore[return-value]
+        if self._exception is not _UNSET:
+            return self._exception
         return None
 
     def _settle(
         self, value: Any, exception: Exception | None, method_name: str
     ) -> None:
         with self._condition:
-            if self._exception is not _NONE:
+            if self._exception is not _UNSET:
                 log.debug(
                     "AsyncResult already settled; ignoring %s()",
                     method_name,
                 )
                 return
             if exception is None:
-                self.value = value
+                self._value = value
             self._exception = exception
             callbacks = self._callbacks
             self._callbacks = None
@@ -135,37 +140,38 @@ class AsyncResult(IAsyncResult):
     def get(self, block: bool = True, timeout: float | None = None) -> Any:
         """Return the stored value or raise the exception.
 
-        If there is no value raises TimeoutError.
+        If there is no value raises :exc:`~kazoo.exceptions.KazooTimeoutError`.
 
         """
         exc = self._exception
-        if exc is _NONE:
+        if exc is _UNSET:
             with self._condition:
-                if self._exception is _NONE and block:
+                if self._exception is _UNSET and block:
                     self._condition.wait(timeout)
                 exc = self._exception
-        if exc is _NONE:
-            raise self._timeout_factory()
+        if exc is _UNSET:
+            raise KazooTimeoutError()
         if exc is None:
-            return self.value
-        raise exc  # type: ignore[misc]
+            return self._value
+        raise exc
 
     def get_nowait(self) -> Any:
         """Return the value or raise the exception without blocking.
 
-        If nothing is available, raises TimeoutError
+        If nothing is available, raises
+        :exc:`~kazoo.exceptions.KazooTimeoutError`.
 
         """
         return self.get(block=False)
 
     def wait(self, timeout: float | None = None) -> bool:
         """Block until the instance is ready."""
-        if self._exception is not _NONE:
+        if self._exception is not _UNSET:
             return True
         with self._condition:
-            if self._exception is _NONE:
+            if self._exception is _UNSET:
                 self._condition.wait(timeout)
-            return self._exception is not _NONE
+            return self._exception is not _UNSET
 
     def rawlink(self, callback: CallbackFunc) -> None:
         """Register a callback to call when a value or an exception is

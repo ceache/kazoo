@@ -57,10 +57,6 @@ def _to_fileno(obj: FdLike) -> int:
     return fd
 
 
-class KazooTimeoutError(Exception):
-    pass
-
-
 def _create_condition() -> threading.Condition:
     return threading.Condition(threading.Lock())
 
@@ -71,7 +67,7 @@ class AsyncResult(utils.AsyncResult):
     __slots__ = ()
 
     def __init__(self, handler: Any) -> None:
-        super().__init__(handler, _create_condition, KazooTimeoutError)
+        super().__init__(handler, _create_condition)
 
 
 class SequentialThreadingHandler(_SequentialHandlerBase, IHandler):
@@ -105,7 +101,6 @@ class SequentialThreadingHandler(_SequentialHandlerBase, IHandler):
 
     name = "sequential_threading_handler"
     _socket_module: ClassVar[Any] = socket
-    timeout_exception = KazooTimeoutError
     sleep_func = staticmethod(time.sleep)
     queue_impl = queue.Queue
     queue_empty = queue.Empty

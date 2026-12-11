@@ -308,8 +308,7 @@ def test_read_only(zkensemble):
     5. Write operations (e.g. `create`) fail and raise
        `NotReadOnlyCallError`.
     """
-    from kazoo.exceptions import NotReadOnlyCallError
-    from kazoo.handlers.threading import KazooTimeoutError
+    from kazoo.exceptions import KazooTimeoutError, NotReadOnlyCallError
     from kazoo.protocol.states import KeeperState
 
     # 1. Verify client connects normally when ensemble is healthy
