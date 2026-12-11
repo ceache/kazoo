@@ -7,14 +7,17 @@ contract (:class:`IAsyncResult`) and internal handler/socket protocols.
 
 from __future__ import annotations
 
+import selectors
+import socket
 import ssl
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
+from typing_extensions import Buffer
+
 from kazoo.protocol.states import KazooState, WatchedEvent
 
 if TYPE_CHECKING:
-    import queue
     from types import TracebackType
 
     from kazoo.protocol.states import Callback
@@ -26,15 +29,6 @@ ListenerFunc = Callable[[KazooState], bool | None]
 
 # Signatures for get, get_children and exists watches
 WatchFunc = Callable[[WatchedEvent], Any]
-
-
-class HasFileNo(Protocol):
-    """Protocol for objects that support a fileno method."""
-
-    def fileno(self) -> int: ...
-
-
-FdLike = int | HasFileNo
 
 
 T_contra = TypeVar("T_contra", contravariant=True)
@@ -53,28 +47,39 @@ class HasUnchroot(Protocol):
     def unchroot(self, path: str) -> str: ...
 
 
-class Socket(HasFileNo, Protocol):
-    """This is for things that provide a socket.socket-like interface.
+class HasFileNo(Protocol):
+    """Protocol for objects that support a fileno method."""
 
-    This is required because:
-    1. The socket in gevent doesn't inherit from socket.socket
-    2. mypy gets confused if you have a method called socket and
-       subsequently attempt to use socket or socket.socket as a return type
+    def fileno(self) -> int: ...
+
+
+FdLike = int | HasFileNo
+
+
+class Socket(HasFileNo, Protocol):
+    """Protocol for objects that provide a ``socket.socket``-like interface.
+
+    Required because greenlet socket implementations (such as gevent's) do not
+    inherit from :class:`socket.socket`.
     """
 
     def close(self) -> None: ...
 
     def fileno(self) -> int: ...
 
-    def getpeername(self) -> tuple[str, int]: ...
+    def getpeername(self) -> tuple[Any, ...]: ...
 
-    def getsockname(self) -> tuple[str, int]: ...
+    def getsockname(self) -> tuple[Any, ...]: ...
 
     def recv(self, bufsize: int, flags: int = 0) -> bytes: ...
 
-    def send(self, data: bytes | memoryview, flags: int = 0) -> int: ...
+    def recv_into(
+        self, buffer: Buffer, nbytes: int = 0, flags: int = 0
+    ) -> int: ...
 
-    def sendall(self, data: bytes, flags: int = 0) -> None: ...
+    def send(self, data: Buffer, flags: int = 0) -> int: ...
+
+    def sendall(self, data: Buffer, flags: int = 0) -> None: ...
 
     def setblocking(self, flags: bool) -> None: ...
 
@@ -92,7 +97,7 @@ class Lockable(Protocol):
     very odd typing, I wouldn't put money on it.
     """
 
-    def __enter__(self) -> None: ...
+    def __enter__(self) -> bool | None: ...
 
     def __exit__(
         self,
@@ -145,12 +150,10 @@ class Event(Protocol):
 class Threadlike(Protocol):
     """Protocol for something like a thread."""
 
-    def is_alive(self) -> bool: ...
-
     def join(self, timeout: float | None = None) -> None: ...
 
 
-SpawnedFunc = Callable[..., None]
+SpawnedFunc = Callable[..., Any]
 
 
 class IHandler(Protocol):
@@ -174,11 +177,6 @@ class IHandler(Protocol):
 
         Human readable name of the Handler interface.
 
-    .. attribute:: timeout_exception
-
-        Exception class that should be thrown and captured if a
-        result is not available within the given time.
-
     .. attribute:: sleep_func
 
         Appropriate sleep function that can be called with a single
@@ -186,11 +184,22 @@ class IHandler(Protocol):
 
     """
 
-    # FIXME These should be methods but I want to avoid changing the API for
-    # now.
-    timeout_exception: type[Exception] = None  # type: ignore[assignment]
-    sleep_func: staticmethod[[float], None] = None  # type: ignore[assignment]
-    queue_impl: type[queue.Queue[Any]] = None  # type: ignore[assignment]
+    # Declared as read-only properties on the Protocol so implementations
+    # may provide class attributes or staticmethods.
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def running(self) -> bool: ...
+
+    @property
+    def timeout_exception(self) -> type[BaseException]: ...
+
+    @property
+    def sleep_func(self) -> Callable[[float], Any]: ...
+
+    @property
+    def queue_impl(self) -> type[Any]: ...
 
     @property
     def ssl_context_cls(self) -> type[ssl.SSLContext]:
@@ -211,11 +220,41 @@ class IHandler(Protocol):
         xlist: Iterable[FdLike],
         timeout: float | None = None,
     ) -> tuple[Iterable[FdLike], Iterable[FdLike], Iterable[FdLike]]:
-        """A select method that implements Python's select.select
-        API"""
+        """A select method that implements Python's select.select API"""
 
     def socket(self) -> Socket:
         """A socket method that implements Python's socket.socket API"""
+
+    def create_selector(self) -> selectors.BaseSelector:
+        """Return a new persistent :class:`selectors.BaseSelector` appropriate
+        for this handler.
+
+        This is the sole socket readiness-polling primitive on
+        :class:`IHandler`.
+        """
+        return selectors.DefaultSelector()
+
+    def yield_control(self) -> None:
+        """Yield execution briefly to sibling coroutines/threads when draining
+        large response bursts without returning to the selector.
+
+        Cooperative greenlet handlers (gevent, eventlet) override this to
+        yield to their hub without introducing wall-clock timer sleep. The
+        default implementation is a no-op suitable for OS-thread handlers.
+        """
+        return
+
+    def getaddrinfo(
+        self,
+        host: str | bytes | None,
+        port: str | bytes | int | None,
+        family: int = 0,
+        type: int = 0,
+        proto: int = 0,
+        flags: int = 0,
+    ) -> list[Any]:
+        """Resolve *host*/*port* using the handler's socket implementation."""
+        return socket.getaddrinfo(host, port, family, type, proto, flags)
 
     def create_connection(
         self,
@@ -345,22 +384,25 @@ class IAsyncResult(Protocol):
     def get_nowait(self) -> Any:
         """Return the value or raise the exception without blocking.
 
-        If nothing is available, raise the Timeout exception class on
-        the associated :class:`IHandler` interface."""
+        If nothing is available, raise
+        :exc:`~kazoo.exceptions.KazooTimeoutError`."""
 
     def wait(self, timeout: float | None = None) -> Any:
         """Block until the instance is ready.
 
-        :param timeout: How long to wait for a value when `block` is
-                        `True`.
-        :type timeout: float
+        :param timeout: Maximum time in seconds to wait, or ``None`` to
+            wait indefinitely.
+        :type timeout: float | None
+        :returns: ``True`` if the result is ready, ``False`` if the
+            timeout expired first.
+        :rtype: bool
 
-        If this instance already holds a value / an exception, return /
-        raise it immediately. Otherwise, block until :meth:`set` or
-        :meth:`set_exception` has been called or until the optional
-        timeout occurs."""
+        If this instance already holds a value or an exception, return
+        ``True`` immediately without raising. Otherwise, block until
+        :meth:`set` or :meth:`set_exception` has been called or until the
+        optional timeout occurs."""
 
-    def rawlink(self, callback: Callable[[IAsyncResult], Any]) -> None:
+    def rawlink(self, callback: Callable[[Any], Any], /) -> None:
         """Register a callback to call when a value or an exception is
         set
 
@@ -372,7 +414,7 @@ class IAsyncResult(Protocol):
 
         """
 
-    def unlink(self, callback: Callable[[IAsyncResult], None]) -> None:
+    def unlink(self, callback: Callable[[Any], Any], /) -> None:
         """Remove the callback set by :meth:`rawlink`
 
         :param callback: A callback function to remove.
@@ -381,6 +423,11 @@ class IAsyncResult(Protocol):
         """
 
     @property
-    def exception(self) -> Exception | None:
+    def value(self) -> Any:
+        """The value set by :meth:`set` or ``None`` if no value has been
+        set"""
+
+    @property
+    def exception(self) -> BaseException | None:
         """The exception set by :meth:`set_exception` or `None` if no
         exception has been set"""

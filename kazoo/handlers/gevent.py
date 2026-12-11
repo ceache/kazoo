@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import gevent
 import gevent.event
@@ -20,9 +20,10 @@ from gevent.lock import RLock
 from kazoo.handlers import utils
 from kazoo.handlers._base import _SequentialHandlerBase
 from kazoo.handlers.utils import selector_select
+from kazoo.interfaces import IHandler
 
 if TYPE_CHECKING:
-    import ssl
+    import selectors
 
     from kazoo.interfaces import (
         Event,
@@ -123,7 +124,7 @@ class AsyncResult(gevent.event.AsyncResult):  # type: ignore[type-arg]
         utils.dispatch_async_callbacks(self._handler, self, callbacks)
 
 
-class SequentialGeventHandler(_SequentialHandlerBase):
+class SequentialGeventHandler(_SequentialHandlerBase, IHandler):
     """Gevent handler for sequentially executing callbacks.
 
     This handler executes callbacks in a sequential manner. A queue is
@@ -153,6 +154,7 @@ class SequentialGeventHandler(_SequentialHandlerBase):
     """
 
     name = "sequential_gevent_handler"
+    _socket_module: ClassVar[Any] = socket
     queue_impl = gevent.queue.Queue
     queue_empty = gevent.queue.Empty
     sleep_func = staticmethod(gevent.sleep)
@@ -168,6 +170,9 @@ class SequentialGeventHandler(_SequentialHandlerBase):
 
     def _current_worker(self) -> Any:
         return gevent.getcurrent()
+
+    def create_selector(self) -> selectors.BaseSelector:
+        return gevent.selectors.DefaultSelector()
 
     def yield_control(self) -> None:
         """Yield to the gevent hub so sibling greenlets can make progress."""
@@ -187,24 +192,6 @@ class SequentialGeventHandler(_SequentialHandlerBase):
 
     def socket(self) -> Socket:
         return utils.create_tcp_socket(socket)
-
-    def create_connection(
-        self,
-        address: tuple[str, str | int],
-        timeout: float | None = None,
-        ssl_context: ssl.SSLContext | None = None,
-        server_hostname: str | None = None,
-    ) -> Socket:
-        return utils.create_tcp_connection(
-            socket,
-            address,
-            timeout=timeout,
-            ssl_context=ssl_context,
-            server_hostname=server_hostname,
-        )
-
-    def create_socket_pair(self) -> tuple[Socket, Socket]:
-        return utils.create_socket_pair(socket)
 
     def event_object(self) -> Event:
         """Create an appropriate Event object"""
