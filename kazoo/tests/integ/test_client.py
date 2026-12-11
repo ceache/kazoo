@@ -438,17 +438,17 @@ class TestConnection:
         client = zkensemble.get_client()
         client.stop()
 
-        write_sock = client._connection._write_sock
+        write_sock = client._connection._transport.write_sock
 
         # close the connection to free the socket
         client.close()
-        assert client._connection._write_sock is None
+        assert client._connection._transport.write_sock is None
 
         # sneak in and patch client to simulate race between a thread
         # calling stop(); close() and one running a command
         oldstate = client._state_machine.state
         client._state_machine.state = Connected()
-        client._connection._write_sock = write_sock
+        client._connection._transport.write_sock = write_sock
 
         try:
             # simulate call made after write socket is closed
@@ -456,7 +456,7 @@ class TestConnection:
                 client.exists("/")
 
             # simulate call made after write socket is set to None
-            client._connection._write_sock = None
+            client._connection._transport.write_sock = None
 
             with pytest.raises(ConnectionClosedError):
                 client.exists("/")
@@ -464,7 +464,7 @@ class TestConnection:
         finally:
             # reset for teardown
             client._state_machine.state = oldstate
-            client._connection._write_sock = None
+            client._connection._transport.write_sock = None
 
     def test_watch_trigger_expire(self, zkclient):
         client = zkclient
@@ -497,7 +497,7 @@ class TestClient:
             assert not client._connection.has_active_routine
             assert client._connection.connection_stopped.is_set()
             assert not client.handler.running
-            sel = client._connection._selector
+            sel = client._connection._transport.selector
             if sel is not None:
                 assert len(sel.get_map()) == 0
             if client.handler.name == "sequential_gevent_handler":
@@ -1831,7 +1831,7 @@ class TestSSLClient:
         # wrapped SSL socket.
         assert client.use_ssl is True
         assert client.certfile and client.keyfile and client.ca
-        assert isinstance(client._connection._socket, ssl.SSLSocket)
+        assert isinstance(client._connection._transport.socket, ssl.SSLSocket)
 
         path = client.create("/1")
         assert path == "/1"
@@ -1848,7 +1848,7 @@ class TestSSLClient:
 
         # Verify that the client is connected via mutual TLS
         assert client.use_ssl is True
-        assert isinstance(client._connection._socket, ssl.SSLSocket)
+        assert isinstance(client._connection._transport.socket, ssl.SSLSocket)
 
         # 1. Test 4LW 'ruok' command over TLS:
         # Exercises client.command() -> create_connection() with peer_host

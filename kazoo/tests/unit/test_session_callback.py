@@ -43,18 +43,24 @@ def test_session_callback_states() -> None:
 
 
 def test_start_fails_immediately_on_auth_failed() -> None:
+    from unittest.mock import patch
+
+    from kazoo.protocol.connection import ConnectionHandler
+
     client = KazooClient()
 
     def fake_conn_start() -> None:
         client.send_event(StartRequested())
         client.send_event(AuthFailedEvent())
 
-    client._connection.start = (  # type: ignore[method-assign]
-        fake_conn_start
-    )
     try:
         start_time = time.monotonic()
-        with pytest.raises(AuthFailedError):
+        with (
+            patch.object(
+                ConnectionHandler, "start", side_effect=fake_conn_start
+            ),
+            pytest.raises(AuthFailedError),
+        ):
             client.start(timeout=10.0)
         elapsed = time.monotonic() - start_time
         assert elapsed < 1.0
@@ -63,6 +69,10 @@ def test_start_fails_immediately_on_auth_failed() -> None:
 
 
 def test_start_fails_immediately_with_underlying_auth_error() -> None:
+    from unittest.mock import patch
+
+    from kazoo.protocol.connection import ConnectionHandler
+
     client = KazooClient()
     expected_err = AuthFailedError("custom auth error")
 
@@ -70,11 +80,13 @@ def test_start_fails_immediately_with_underlying_auth_error() -> None:
         client.send_event(StartRequested())
         client.send_event(AuthFailedEvent(error=expected_err))
 
-    client._connection.start = (  # type: ignore[method-assign]
-        fake_conn_start
-    )
     try:
-        with pytest.raises(AuthFailedError) as exc_info:
+        with (
+            patch.object(
+                ConnectionHandler, "start", side_effect=fake_conn_start
+            ),
+            pytest.raises(AuthFailedError) as exc_info,
+        ):
             client.start(timeout=10.0)
         assert exc_info.value is expected_err
     finally:
@@ -82,6 +94,10 @@ def test_start_fails_immediately_with_underlying_auth_error() -> None:
 
 
 def test_start_async_triggers_on_auth_failed() -> None:
+    from unittest.mock import patch
+
+    from kazoo.protocol.connection import ConnectionHandler
+
     client = KazooClient()
     expected_err = AuthFailedError("custom auth error")
 
@@ -89,11 +105,11 @@ def test_start_async_triggers_on_auth_failed() -> None:
         client.send_event(StartRequested())
         client.send_event(AuthFailedEvent(error=expected_err))
 
-    client._connection.start = (  # type: ignore[method-assign]
-        fake_conn_start
-    )
     try:
-        res = client.start_async()
+        with patch.object(
+            ConnectionHandler, "start", side_effect=fake_conn_start
+        ):
+            res = client.start_async()
         assert res.ready()
         assert not res.successful()
         assert res.exception is expected_err
@@ -106,6 +122,10 @@ def test_start_async_triggers_on_auth_failed() -> None:
 
 
 def test_start_async_success() -> None:
+    from unittest.mock import patch
+
+    from kazoo.protocol.connection import ConnectionHandler
+
     client = KazooClient()
 
     def fake_conn_start() -> None:
@@ -118,26 +138,31 @@ def test_start_async_success() -> None:
             )
         )
 
-    client._connection.start = (  # type: ignore[method-assign]
-        fake_conn_start
-    )
     try:
-        res = client.start_async()
-        assert res.ready()
-        assert res.successful()
-        assert res.get() is True
-        assert client.connected
+        with patch.object(
+            ConnectionHandler, "start", side_effect=fake_conn_start
+        ):
+            res = client.start_async()
+            assert res.ready()
+            assert res.successful()
+            assert res.get() is True
+            assert client.connected
 
-        # Calling start_async when already connected returns completed result
-        res2 = client.start_async()
-        assert res2.ready()
-        assert res2.successful()
-        assert res2.get() is True
+            # Calling start_async when already connected returns completed
+            # result
+            res2 = client.start_async()
+            assert res2.ready()
+            assert res2.successful()
+            assert res2.get() is True
     finally:
         client.handler.stop()
 
 
 def test_start_async_recovers_from_expired_session() -> None:
+    from unittest.mock import patch
+
+    from kazoo.protocol.connection import ConnectionHandler
+
     client = KazooClient()
 
     def fake_conn_start() -> None:
@@ -153,11 +178,11 @@ def test_start_async_recovers_from_expired_session() -> None:
             )
         )
 
-    client._connection.start = (  # type: ignore[method-assign]
-        fake_conn_start
-    )
     try:
-        res = client.start_async()
+        with patch.object(
+            ConnectionHandler, "start", side_effect=fake_conn_start
+        ):
+            res = client.start_async()
         assert res.ready()
         assert res.successful()
         assert res.get() is True

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -86,7 +86,7 @@ class TestRateControl:
 
             mock_sock = Mock()
             mock_conn = Mock()
-            mock_conn._write_sock = mock_sock
+            mock_conn._transport.write_sock = mock_sock
             client._connection = mock_conn
 
             res1 = handler.async_result()
@@ -161,8 +161,7 @@ class TestRateControl:
 
         # Mock read_sock and write_sock
         mock_read_sock = Mock()
-        conn._read_sock = mock_read_sock
-        conn._write = Mock()  # type: ignore[method-assign]
+        conn._transport.read_sock = mock_read_sock
         conn._requests.xid = 0
 
         # Queue 5 requests
@@ -181,36 +180,42 @@ class TestRateControl:
                 limit is None or len(client._request_manager.pending) < limit
             )
 
-        # Tick 1: send requests up to limit=2
-        assert can_send()
-        conn._send_request(10.0)
-        assert len(client._request_manager.pending) == 2
-        assert len(client._request_manager.queue) == 3
+        with patch.object(ConnectionHandler, "_write"):
+            # Tick 1: send requests up to limit=2
+            assert can_send()
+            conn._send_request(10.0)
+            assert len(client._request_manager.pending) == 2
+            assert len(client._request_manager.queue) == 3
 
-        # Limit reached! can_send must be False
-        assert not can_send()
+            # Limit reached! can_send must be False
+            assert not can_send()
 
-        # Response arrives for request 0
-        req, async_obj, xid = client._request_manager.pending.popleft()
-        async_obj.set("resp_0")
-        assert len(client._request_manager.pending) == 1
+            # Response arrives for request 0
+            req, async_obj, xid = client._request_manager.pending.popleft()
+            async_obj.set("resp_0")
+            assert len(client._request_manager.pending) == 1
 
-        # Now can_send is True again!
-        assert can_send()
+            # Now can_send is True again!
+            assert can_send()
 
-        # Tick 2: send request 2 up to limit=2
-        conn._send_request(10.0)
-        assert len(client._request_manager.pending) == 2
-        assert len(client._request_manager.queue) == 2
-        assert not can_send()
+            # Tick 2: send request 2 up to limit=2
+            conn._send_request(10.0)
+            assert len(client._request_manager.pending) == 2
+            assert len(client._request_manager.queue) == 2
+            assert not can_send()
 
-        # Complete remaining requests
-        while client._request_manager.pending or client._request_manager.queue:
-            if can_send() and client._request_manager.queue:
-                conn._send_request(10.0)
-            elif client._request_manager.pending:
-                req, async_obj, xid = client._request_manager.pending.popleft()
-                async_obj.set(f"resp_{xid}")
+            # Complete remaining requests
+            while (
+                client._request_manager.pending
+                or client._request_manager.queue
+            ):
+                if can_send() and client._request_manager.queue:
+                    conn._send_request(10.0)
+                elif client._request_manager.pending:
+                    req, async_obj, xid = (
+                        client._request_manager.pending.popleft()
+                    )
+                    async_obj.set(f"resp_{xid}")
 
         assert len(client._request_manager.pending) == 0
         assert len(client._request_manager.queue) == 0
@@ -234,7 +239,7 @@ class TestRateControl:
 
             mock_sock = Mock()
             mock_conn = Mock()
-            mock_conn._write_sock = mock_sock
+            mock_conn._transport.write_sock = mock_sock
             client._connection = mock_conn
 
             cache = TreeCache(client, "/test")
