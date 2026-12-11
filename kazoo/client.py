@@ -437,7 +437,6 @@ class KazooClient:
         self._conn_result: IAsyncResult | None = None
         self._auth_error: Exception | None = None
 
-        extra_kwargs: dict[str, Any] = dict(kwargs)
         self._conn_retry, self._retry = self._build_retry_policies(
             connection_retry, command_retry, extra_kwargs
         )
@@ -2247,7 +2246,7 @@ class TransactionRequest:
             container,
             ttl,
         )
-        self._add(opcode, None)
+        self._add(opcode)
         if not include_data and opcode.type != Create.type:
             self._strip_stat_indices.add(len(self.operations) - 1)
 

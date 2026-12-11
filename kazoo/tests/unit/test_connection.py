@@ -740,13 +740,19 @@ class TestRWServerSelection:
         handler.select.return_value = ([sock], [], [])
         client.handler = handler
         client._state = KeeperState.CONNECTING
+        client._session_timeout = 10_000
+        client.hosts = [("ro.example", 2181)]
+        client.concurrent_request_limit = None
         retry = KazooRetry()
         logger = logging.getLogger("kazoo.test.rw_attempt")
         connection = ConnectionHandler(client, retry, logger=logger)
         connection._rw_server = ("rw.example", "10.0.0.2", 2182)
 
         def fake_connect(
-            host: str, hostip: str, port: int
+            host: str,
+            hostip: str,
+            port: int,
+            timeout: float | None = None,
         ) -> tuple[float, float]:
             connection._socket = sock
             return (10.0, 10.0)
@@ -766,7 +772,9 @@ class TestRWServerSelection:
 
         assert result is STOP_CONNECTING
         assert connection._rw_server is None
-        mock_connect.assert_called_once_with("rw.example", "10.0.0.2", 2182)
+        mock_connect.assert_called_once_with(
+            "rw.example", "10.0.0.2", 2182, timeout=10.0
+        )
         assert (
             "Found r/w server to use, rw.example(10.0.0.2):2182" in caplog.text
         )
@@ -780,6 +788,8 @@ class TestRWServerSelection:
         handler.timeout_exception = TimeoutError
         client.handler = handler
         client._state = KeeperState.CONNECTING
+        client._session_timeout = 10_000
+        client.concurrent_request_limit = None
         client.hosts = [
             ("ro.example", 2181),
             ("other.example", 2183),
@@ -797,7 +807,10 @@ class TestRWServerSelection:
         connect_calls: list[tuple[str, str, int]] = []
 
         def fake_connect(
-            host: str, hostip: str, port: int
+            host: str,
+            hostip: str,
+            port: int,
+            timeout: float | None = None,
         ) -> tuple[float, float]:
             connect_calls.append((host, hostip, port))
             if len(connect_calls) == 1:
