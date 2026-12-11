@@ -14,12 +14,13 @@ environments that use threads.
 from __future__ import annotations
 
 import queue
+import selectors
 import socket
 import ssl
 import threading
 import time
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from kazoo.handlers import utils
 from kazoo.handlers._base import _SequentialHandlerBase
@@ -103,8 +104,9 @@ class SequentialThreadingHandler(_SequentialHandlerBase, IHandler):
     """
 
     name = "sequential_threading_handler"
+    _socket_module: ClassVar[Any] = socket
     timeout_exception = KazooTimeoutError
-    sleep_func = staticmethod(time.sleep)  # type: ignore[assignment]
+    sleep_func = staticmethod(time.sleep)
     queue_impl = queue.Queue
     queue_empty = queue.Empty
     ssl_context_cls = ssl.SSLContext
@@ -119,6 +121,9 @@ class SequentialThreadingHandler(_SequentialHandlerBase, IHandler):
     def _current_worker(self) -> threading.Thread:
         return threading.current_thread()
 
+    def create_selector(self) -> selectors.BaseSelector:
+        return selectors.DefaultSelector()
+
     def select(
         self, *args: Any, **kwargs: Any
     ) -> tuple[Iterable[FdLike], Iterable[FdLike], Iterable[FdLike]]:
@@ -126,24 +131,6 @@ class SequentialThreadingHandler(_SequentialHandlerBase, IHandler):
 
     def socket(self) -> Socket:
         return utils.create_tcp_socket(socket)
-
-    def create_connection(
-        self,
-        address: tuple[str, str | int],
-        timeout: float | None = None,
-        ssl_context: ssl.SSLContext | None = None,
-        server_hostname: str | None = None,
-    ) -> Socket:
-        return utils.create_tcp_connection(
-            socket,
-            address,
-            timeout=timeout,
-            ssl_context=ssl_context,
-            server_hostname=server_hostname,
-        )
-
-    def create_socket_pair(self) -> tuple[Socket, Socket]:
-        return utils.create_socket_pair(socket)
 
     def event_object(self) -> Event:
         """Create an appropriate Event object"""

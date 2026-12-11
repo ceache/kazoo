@@ -738,7 +738,7 @@ class ConnectionHandler:
         for host, port in self.client.hosts:
             try:
                 host = host.strip()
-                for rhost in socket.getaddrinfo(
+                for rhost in self.handler.getaddrinfo(
                     host, port, 0, 0, socket.IPPROTO_TCP
                 ):
                     host_ports.append(

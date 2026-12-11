@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable, Generator
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import eventlet
 from eventlet import queue as green_queue
@@ -16,14 +16,14 @@ from eventlet.green import threading as green_threading
 from kazoo.handlers import utils
 from kazoo.handlers._base import _SequentialHandlerBase
 from kazoo.handlers.utils import selector_select
+from kazoo.interfaces import IHandler
 
 if TYPE_CHECKING:
-    import ssl
+    import selectors
 
     from kazoo.interfaces import (
         Event,
         FdLike,
-        IHandler,
         Lockable,
         ReentrantLock,
         Socket,
@@ -68,8 +68,7 @@ class AsyncResult(utils.AsyncResult):
         )
 
 
-# FIXME This should inherit from IHandler
-class SequentialEventletHandler(_SequentialHandlerBase):
+class SequentialEventletHandler(_SequentialHandlerBase, IHandler):
     """Eventlet handler for sequentially executing callbacks.
 
     This handler executes callbacks in a sequential manner. A queue is
@@ -99,6 +98,7 @@ class SequentialEventletHandler(_SequentialHandlerBase):
     """
 
     name = "sequential_eventlet_handler"
+    _socket_module: ClassVar[Any] = green_socket
     queue_impl = green_queue.LightQueue
     queue_empty = green_queue.Empty
     sleep_func = staticmethod(eventlet.sleep)
@@ -127,15 +127,17 @@ class SequentialEventletHandler(_SequentialHandlerBase):
     def _current_worker(self) -> Any:
         return eventlet.getcurrent()
 
+    def create_selector(self) -> selectors.BaseSelector:
+        return cast(
+            "selectors.BaseSelector", green_selectors.DefaultSelector()
+        )
+
     def yield_control(self) -> None:
         """Yield to the eventlet hub so sibling greenlets can make progress."""
         eventlet.sleep(0)  # type: ignore[no-untyped-call]
 
     def socket(self) -> Socket:
         return utils.create_tcp_socket(green_socket)
-
-    def create_socket_pair(self) -> tuple[Socket, Socket]:
-        return utils.create_socket_pair(green_socket)
 
     def event_object(self) -> Event:
         return cast(
@@ -153,21 +155,6 @@ class SequentialEventletHandler(_SequentialHandlerBase):
         return cast(
             "ReentrantLock",
             green_threading.RLock(),  # type: ignore[attr-defined]
-        )
-
-    def create_connection(
-        self,
-        address: tuple[str, str | int],
-        timeout: float | None = None,
-        ssl_context: ssl.SSLContext | None = None,
-        server_hostname: str | None = None,
-    ) -> Socket:
-        return utils.create_tcp_connection(
-            green_socket,
-            address,
-            timeout=timeout,
-            ssl_context=ssl_context,
-            server_hostname=server_hostname,
         )
 
     # FIXME fix parameters
