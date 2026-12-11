@@ -9,13 +9,14 @@ from unittest.mock import patch
 
 import pytest
 
-from kazoo.exceptions import ConnectionLoss
-from kazoo.protocol.connection import _CONNECTION_DROP
+from kazoo.exceptions import ConnectionLoss, ReplyTooLargeError
+from kazoo.protocol.connection import ConnectionHandler
 from kazoo.protocol.serialization import (
     Connect,
     _write_string_into,
     int_struct,
 )
+from kazoo.protocol.session import _CONNECTION_DROP
 from kazoo.protocol.states import KazooState
 from kazoo.testing.common import _close_client
 from kazoo.tests.util import wait
@@ -38,7 +39,9 @@ class Delete(namedtuple("Delete", "path version")):
 class TestConnectionHandler:
     def test_bad_deserialization(self, zkclient):
         async_object = zkclient.handler.async_result()
-        zkclient._queue.append((Delete(zkclient.chroot, -1), async_object))
+        zkclient._request_manager.queue.append(
+            (Delete(zkclient.chroot, -1), async_object)
+        )
         zkclient._connection._write_sock.send(b"\0")
 
         with pytest.raises(ValueError):
@@ -62,18 +65,19 @@ class TestConnectionHandler:
             _close_client(client)
 
     def test_connection_read_timeout(self, zkclient):
+        from kazoo.exceptions import KazooTimeoutError
+
         ev = threading.Event()
         path = "/" + uuid.uuid4().hex
-        handler = zkclient.handler
-        _select = handler.select
-        _socket = zkclient._connection._socket
+        conn = zkclient._connection
+        orig_read_packet = conn._read_packet
+        _socket = conn._socket
 
-        def delayed_select(*args, **kwargs):
-            result = _select(*args, **kwargs)
-            if len(args[0]) == 1 and _socket in args[0]:
-                # for any socket read, simulate a timeout
-                return [], [], []
-            return result
+        def timed_out_read(timeout, **kwargs):
+            if conn._socket is _socket:
+                # for any socket read on current socket, simulate a timeout
+                raise KazooTimeoutError("socket time-out during read")
+            return orig_read_packet(timeout, **kwargs)
 
         def back(state):
             if state == KazooState.CONNECTED:
@@ -82,29 +86,26 @@ class TestConnectionHandler:
         zkclient.add_listener(back)
         zkclient.create(path, b"1")
         try:
-            handler.select = delayed_select
+            conn._read_packet = timed_out_read
             with pytest.raises(ConnectionLoss):
                 zkclient.get(path)
         finally:
-            handler.select = _select
+            conn._read_packet = orig_read_packet
         # the client reconnects automatically
         ev.wait(5)
         assert ev.is_set()
         assert zkclient.get(path)[0] == b"1"
 
     def test_connection_write_timeout(self, zkclient):
+        from kazoo.exceptions import KazooTimeoutError
+
         ev = threading.Event()
         path = "/" + uuid.uuid4().hex
-        handler = zkclient.handler
-        _select = handler.select
-        _socket = zkclient._connection._socket
+        orig_write = zkclient._connection._write
 
-        def delayed_select(*args, **kwargs):
-            result = _select(*args, **kwargs)
-            if _socket in args[1]:
-                # for any socket write, simulate a timeout
-                return [], [], []
-            return result
+        def delayed_write(msg, timeout=None):
+            # for any socket write, simulate a timeout
+            raise KazooTimeoutError("socket time-out during write")
 
         def back(state):
             if state == KazooState.CONNECTED:
@@ -113,29 +114,26 @@ class TestConnectionHandler:
         zkclient.add_listener(back)
 
         try:
-            handler.select = delayed_select
+            zkclient._connection._write = delayed_write
             with pytest.raises(ConnectionLoss):
                 zkclient.create(path)
         finally:
-            handler.select = _select
+            zkclient._connection._write = orig_write
         # the client reconnects automatically
         ev.wait(5)
         assert ev.is_set()
         assert zkclient.exists(path) is None
 
     def test_connection_deserialize_fail(self, zkclient):
+        from kazoo.exceptions import KazooTimeoutError
+
         ev = threading.Event()
         path = "/" + uuid.uuid4().hex
-        handler = zkclient.handler
-        _select = handler.select
-        _socket = zkclient._connection._socket
+        orig_write = zkclient._connection._write
 
-        def delayed_select(*args, **kwargs):
-            result = _select(*args, **kwargs)
-            if _socket in args[1]:
-                # for any socket write, simulate a timeout
-                return [], [], []
-            return result
+        def delayed_write(msg, timeout=None):
+            # for any socket write, simulate a timeout
+            raise KazooTimeoutError("socket time-out during write")
 
         def back(state):
             if state == KazooState.CONNECTED:
@@ -157,11 +155,11 @@ class TestConnectionHandler:
         with patch.object(Connect, "deserialize") as mock_deserialize:
             mock_deserialize.side_effect = bad_deserialize
             try:
-                handler.select = delayed_select
+                zkclient._connection._write = delayed_write
                 with pytest.raises(ConnectionLoss):
                     zkclient.create(path)
             finally:
-                handler.select = _select
+                zkclient._connection._write = orig_write
             # the client reconnects automatically but the first attempt will
             # hit a deserialize failure. wait for that.
             deserialize_ev.wait(5)
@@ -213,6 +211,8 @@ class TestConnectionHandler:
         write_sock.getsockname()
 
     def test_dirty_sock(self, zkclient):
+        import selectors
+
         read_sock = zkclient._connection._read_sock
         write_sock = zkclient._connection._write_sock
 
@@ -223,7 +223,66 @@ class TestConnectionHandler:
         write_sock.send(b"\0")
 
         # eventually this byte should disappear from socket
-        wait(lambda: zkclient.handler.select([read_sock], [], [], 0)[0] == [])
+        with zkclient.handler.create_selector() as sel:
+            sel.register(read_sock, selectors.EVENT_READ)
+            wait(lambda: sel.select(0) == [])
+
+    def test_reply_too_large_keeps_session_and_raised_limit_succeeds(
+        self, zkclient, zkensemble
+    ):
+        parent = "/" + uuid.uuid4().hex
+        zkclient.create(parent, b"ok")
+        for i in range(50):
+            zkclient.create(f"{parent}/child-{i:02d}")
+
+        small_client = zkensemble.get_client(max_buffer=256)
+        large_client = zkensemble.get_client(max_buffer=8192)
+        try:
+            small_client.start()
+            small_client.chroot = zkclient.chroot
+            session_id = small_client.client_id[0]
+            states = []
+            small_client.add_listener(states.append)
+
+            with pytest.raises(ReplyTooLargeError, match="max_buffer"):
+                small_client.get_children(parent)
+
+            assert states == []
+            assert small_client.connected is True
+            assert small_client.client_id[0] == session_id
+            data, _ = small_client.get(parent)
+            assert data == b"ok"
+
+            large_client.start()
+            large_client.chroot = zkclient.chroot
+            children = large_client.get_children(parent)
+            assert len(children) == 50
+        finally:
+            try:
+                _close_client(small_client)
+            finally:
+                _close_client(large_client)
+
+    def test_get_max_data_size_succeeds_with_default_max_buffer(
+        self, zkensemble
+    ):
+        # 1,048,494 B znode fits in server jute.maxbuffer (0xFFFFF) on Create
+        # and yields a 1,048,582 B GetData reply (> 0xFFFFF, <= 0xFFFFF + 88).
+        client = zkensemble.get_client()
+        path = "/" + uuid.uuid4().hex[:6]
+        max_data = b"x" * 1_048_494
+        try:
+            client.start()
+            client.create(path, max_data)
+            data, stat = client.get(path)
+            assert data == max_data
+            assert stat.data_length == len(max_data)
+        finally:
+            try:
+                if client.connected and client.exists(path):
+                    client.delete(path)
+            finally:
+                _close_client(client)
 
 
 class TestConnectionDrop:
@@ -234,11 +293,23 @@ class TestConnectionDrop:
             if state == KazooState.CONNECTED:
                 ev.set()
 
-        # create a node with a large value and stop the ZK node
+        # create a node with a large value and drop the connection in-flight
         path = "/" + uuid.uuid4().hex
         zkclient.create(path)
         zkclient.add_listener(back)
-        result = zkclient.set_async(path, b"a" * 1000 * 1024)
+        # Defer wake() across set_async so _CONNECTION_DROP is queued directly
+        # behind SetData before zk_loop drains the queue (avoiding a loopback
+        # race where SetData completes before _CONNECTION_DROP is enqueued).
+        conn = zkclient._connection
+        orig_wake = ConnectionHandler.wake
+
+        def defer_wake(self):
+            if self is conn:
+                return True
+            return orig_wake(self)
+
+        with patch.object(ConnectionHandler, "wake", defer_wake):
+            result = zkclient.set_async(path, b"a" * 1000 * 1024)
         zkclient._call(_CONNECTION_DROP, None)
 
         with pytest.raises(ConnectionLoss):
@@ -320,25 +391,6 @@ def test_read_only(zkensemble):
         _close_client(client)
 
     # 2. Stop 2 of 3 nodes to break quorum and force zoo1 into Read-Only mode
-    stop_errors: list[BaseException] = []
-
-    def _stop_member(member: str) -> None:
-        try:
-            zkensemble.stop(member)
-        except BaseException as exc:
-            stop_errors.append(exc)
-
-    zk_stop_threads = [
-        threading.Thread(target=_stop_member, args=("zoo2",), daemon=True),
-        threading.Thread(target=_stop_member, args=("zoo3",), daemon=True),
-    ]
-    for thread in zk_stop_threads:
-        thread.start()
-    for thread in zk_stop_threads:
-        thread.join(timeout=30.0)
-        assert not thread.is_alive(), "ensemble stop thread timed out"
-    assert stop_errors == []
-
     ro_client = zkensemble.get_client(
         hosts=f"{zkensemble.zk_ip}:{zkensemble.zk1_port}", read_only=True
     )
@@ -346,6 +398,25 @@ def test_read_only(zkensemble):
         hosts=f"{zkensemble.zk_ip}:{zkensemble.zk1_port}", read_only=False
     )
     try:
+        stop_errors: list[BaseException] = []
+
+        def _stop_member(member: str) -> None:
+            try:
+                zkensemble.stop(member)
+            except BaseException as exc:
+                stop_errors.append(exc)
+
+        zk_stop_threads = [
+            threading.Thread(target=_stop_member, args=("zoo2",), daemon=True),
+            threading.Thread(target=_stop_member, args=("zoo3",), daemon=True),
+        ]
+        for thread in zk_stop_threads:
+            thread.start()
+        for thread in zk_stop_threads:
+            thread.join(timeout=30.0)
+            assert not thread.is_alive(), "ensemble stop thread timed out"
+        assert stop_errors == []
+
         # Poll `isro` until zoo1's leader election rounds time out and
         # ReadOnlyZooKeeperServer starts answering read-only requests.
         _wait_for_read_only(

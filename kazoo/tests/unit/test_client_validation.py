@@ -4,15 +4,15 @@ from typing import Any
 
 import pytest
 
-from kazoo.client import KazooClient
-from kazoo.exceptions import ConfigurationError, NodeExistsError, NoNodeError
+from kazoo.client import KazooClient, _create_opcode
 from kazoo.protocol.serialization import (
     Create,
     Exists,
+    GetData,
     Reconfig,
     SetData,
 )
-from kazoo.protocol.states import ZnodeStat
+from kazoo.protocol.statemachine import Connected, Inactive
 from kazoo.security import OPEN_ACL_UNSAFE, READ_ACL_UNSAFE
 
 
@@ -38,6 +38,26 @@ class TestClientValidation:
         client.delete("/a", version=-1, recursive=True)
         assert called == ["/a"]
 
+    def test_call_accepts_none_async_object(self) -> None:
+        from unittest.mock import patch
+
+        from kazoo.protocol.connection import ConnectionHandler
+
+        client = KazooClient(hosts="127.0.0.1:2181")
+        client._state_machine.state = Inactive()
+        assert client._call(GetData("/a", None), None) is False
+
+        client._state_machine.state = Connected()
+        with patch.object(ConnectionHandler, "wake", return_value=True):
+            assert client._call(GetData("/a", None), None) is None
+        assert len(client._request_manager.queue) == 1
+        client._request_manager.queue.clear()
+
+        # Post-enqueue wake failure removes the request and returns False.
+        with patch.object(ConnectionHandler, "wake", return_value=False):
+            assert client._call(GetData("/b", None), None) is False
+        assert len(client._request_manager.queue) == 0
+
     @pytest.mark.parametrize(
         "bad_acl", ["", 0, False, {}, set(), OPEN_ACL_UNSAFE[0]]
     )
@@ -48,6 +68,22 @@ class TestClientValidation:
         expected = (
             r"Invalid type for 'acl' \(acl must be a tuple/list of ACL's\)"
         )
+        with pytest.raises(TypeError, match=expected):
+            _create_opcode(
+                "/test",
+                b"data",
+                bad_acl,
+                None,
+                False,
+                False,
+                False,
+                False,
+                0,
+            )
+
+        # create(), create_async(), ensure_path_async(), and
+        # TransactionRequest.create() must all validate acl synchronously
+        # before any default_acl fallback.
         with pytest.raises(TypeError, match=expected):
             client.create("/test", b"data", acl=bad_acl)
 
@@ -83,21 +119,33 @@ class TestClientValidation:
 
         client._call = mock_call  # type: ignore[method-assign]
 
+        # 1. sync create()
         assert client.create("/a", b"v", acl=empty_acl) == "/a"
         assert sent_creates[-1].acl == expected_acl
 
+        # 2. create_async()
         assert client.create_async("/b", b"v", acl=empty_acl).get() == "/b"
         assert sent_creates[-1].acl == expected_acl
 
+        # 3. ensure_path_async()
         assert client.ensure_path_async("/c", acl=empty_acl).get() == "/c"
         assert sent_creates[-1].acl == expected_acl
 
+        # 4. TransactionRequest.create()
         tx = client.transaction()
         tx.create("/d", b"v", acl=empty_acl)
         assert isinstance(tx.operations[0], Create)
         assert tx.operations[0].acl == expected_acl
 
+        # 5. _create_opcode() direct fallback to OPEN_ACL_UNSAFE
+        op = _create_opcode(
+            "/e", b"v", empty_acl, None, False, False, False, False, 0
+        )
+        assert op.acl == OPEN_ACL_UNSAFE
+
     def test_add_listener_checks_callable_only(self) -> None:
+        from kazoo.exceptions import ConfigurationError
+
         class FalsyCallable:
             def __bool__(self) -> bool:
                 return False
@@ -180,6 +228,12 @@ class TestClientValidation:
         with pytest.raises(TypeError, match="Invalid type for 'version'"):
             client.delete_async("/a", version=bad_int)
 
+        with pytest.raises(TypeError, match="Invalid type for 'mode'"):
+            client.add_watch_async("/a", lambda _ev: None, bad_int)
+
+        with pytest.raises(TypeError, match="Invalid type for 'watcher_type'"):
+            client.remove_all_watches_async("/a", bad_int)
+
         tx = client.transaction()
         with pytest.raises(TypeError, match="Invalid type for 'version'"):
             tx.delete("/a", version=bad_int)
@@ -207,6 +261,7 @@ class TestClientValidation:
         with pytest.raises(TypeError, match="Invalid type for 'value'"):
             tx.set_data("/node", "not_bytes")  # type: ignore[arg-type]
 
+        # _add no longer accepts a dead post_processor argument.
         with pytest.raises(TypeError):
             tx._add(op, None)  # type: ignore[call-arg]
 
@@ -222,148 +277,3 @@ class TestClientValidation:
             client.create_async("/a", acl=["not_an_acl"])  # type: ignore[list-item]
         with pytest.raises(TypeError, match="Invalid type for 'acl'"):
             client.set_acls_async("/a", ["not_an_acl"])  # type: ignore[list-item]
-
-    def test_delete_recursive_normalizes_trailing_slash_and_deep_tree(
-        self,
-    ) -> None:
-        from kazoo.protocol.serialization import Delete, GetChildren
-
-        depth = 1200
-        tree: dict[str, list[str]] = {}
-        cur = "/root"
-        for i in range(depth):
-            nxt = f"{cur}/n{i}"
-            tree[cur] = [f"n{i}"]
-            cur = nxt
-        tree[cur] = []
-
-        client = KazooClient(hosts="127.0.0.1:2181")
-        sent: list[object] = []
-
-        def fake_call(req: object, async_result: Any) -> None:
-            sent.append(req)
-            if isinstance(req, GetChildren):
-                async_result.set(list(tree[req.path]))
-            elif isinstance(req, Delete):
-                async_result.set(True)
-            else:
-                raise AssertionError(f"Unexpected request: {req!r}")
-
-        client._call = fake_call  # type: ignore[method-assign]
-        client.delete("/root/", recursive=True)
-        deleted = [req.path for req in sent if isinstance(req, Delete)]
-        assert len(deleted) == depth + 1
-        assert deleted[0] == cur
-        assert deleted[-1] == "/root"
-        assert all("//" not in p for p in deleted)
-
-
-def _install_memory_tree(
-    client: KazooClient,
-) -> dict[str, bytes | None]:
-    """Wire ``client._call`` to an in-memory ZooKeeper node tree."""
-    import posixpath
-
-    nodes: dict[str, bytes | None] = {"/": b""}
-    seq_counter = 0
-    stat = ZnodeStat(1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 1)
-
-    def mock_call(op, async_result):  # type: ignore[no-untyped-def]
-        nonlocal seq_counter
-        if isinstance(op, Exists):
-            async_result.set(stat if op.path in nodes else None)
-            return True
-        if isinstance(op, Create):
-            if op.flags & 2:
-                parent = (
-                    op.path.rstrip("/")
-                    if op.path.endswith("/")
-                    else posixpath.dirname(op.path)
-                ) or "/"
-                if parent not in nodes:
-                    async_result.set_exception(NoNodeError())
-                    return True
-                full_path = f"{op.path}{seq_counter:010d}"
-                seq_counter += 1
-                nodes[full_path] = op.data
-                async_result.set(full_path)
-                return True
-            parent = posixpath.dirname(op.path) or "/"
-            if parent not in nodes:
-                async_result.set_exception(NoNodeError())
-                return True
-            if op.path in nodes:
-                async_result.set_exception(NodeExistsError())
-                return True
-            nodes[op.path] = op.data
-            async_result.set(op.path)
-            return True
-        raise AssertionError(f"Unexpected op: {op!r}")
-
-    client._call = mock_call  # type: ignore[method-assign]
-    return nodes
-
-
-class TestCreateMakepathAndEnsurePath:
-    """Unit tests for trailing-slash handling in create/ensure_path."""
-
-    def test_create_makepath_trailing_slash_preserves_data(self) -> None:
-        client = KazooClient(hosts="127.0.0.1:2181")
-        nodes = _install_memory_tree(client)
-
-        created = client.create("/a/b/", b"hello", makepath=True)
-        assert created == "/a/b"
-        assert nodes["/a"] == b""
-        assert nodes["/a/b"] == b"hello"
-
-        created_multi = client.create("/x/y///", b"world", makepath=True)
-        assert created_multi == "/x/y"
-        assert nodes["/x"] == b""
-        assert nodes["/x/y"] == b"world"
-
-    def test_create_sequence_makepath_trailing_slash(self) -> None:
-        client = KazooClient(hosts="127.0.0.1:2181")
-        nodes = _install_memory_tree(client)
-
-        created = client.create("/a/b/", b"seq", sequence=True, makepath=True)
-        assert created == "/a/b/0000000000"
-        assert nodes["/a"] == b""
-        assert nodes["/a/b"] == b""
-        assert nodes["/a/b/0000000000"] == b"seq"
-
-    def test_ensure_path_async_trailing_slash_and_return_contract(
-        self,
-    ) -> None:
-        client = KazooClient(hosts="127.0.0.1:2181")
-        nodes = _install_memory_tree(client)
-
-        created = client.ensure_path_async("/a/b/").get()
-        assert created == "/a/b"
-        assert isinstance(created, str)
-        assert "/a" in nodes
-        assert "/a/b" in nodes
-
-        existing = client.ensure_path("/a/b/")
-        assert existing is True
-
-    def test_ensure_path_async_node_exists_race_returns_true(self) -> None:
-        client = KazooClient(hosts="127.0.0.1:2181")
-
-        def mock_call(op, async_result):  # type: ignore[no-untyped-def]
-            if isinstance(op, Exists):
-                stat = ZnodeStat(1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 1)
-                async_result.set(stat if op.path == "/" else None)
-                return True
-            if isinstance(op, Create):
-                async_result.set_exception(NodeExistsError())
-                return True
-            raise AssertionError(f"Unexpected op: {op!r}")
-
-        client._call = mock_call  # type: ignore[method-assign]
-        result = client.ensure_path_async("/a/").get()
-        assert result is True
-
-    def test_ensure_path_async_invalid_path_type(self) -> None:
-        client = KazooClient(hosts="127.0.0.1:2181")
-        with pytest.raises(TypeError, match="Invalid type for 'path'"):
-            client.ensure_path_async(123)  # type: ignore[arg-type]

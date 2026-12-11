@@ -444,7 +444,7 @@ class TestExistingDataWatcher:
         # ExistingDataWatch must NOT leave any watch behind on the deleted
         # node.
         full_path = zkclient.chroot + path
-        assert full_path not in zkclient._data_watchers
+        assert full_path not in zkclient._watcher_manager.data_watchers
 
         # Recreating the node must not trigger any further callback
         zkclient.create(path, b"leak_test_recreated")
