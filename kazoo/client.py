@@ -6,6 +6,7 @@ import inspect
 import logging
 import math
 import re
+import time
 import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -1017,7 +1018,9 @@ class KazooClient:
         """
         self._connection.close()
 
-    def command(self, cmd: bytes = b"ruok") -> str:
+    _MAX_COMMAND_RESPONSE_BYTES = 16 * 1024 * 1024
+
+    def command(self, cmd: bytes | bytearray = b"ruok") -> str:
         """Sent a management command to the current ZK server.
 
         Examples are `ruok`, `envi` or `stat`.
@@ -1026,6 +1029,7 @@ class KazooClient:
         :rtype: str
 
         :raises:
+            :exc:`TypeError` if `cmd` is not bytes or bytearray,
             :exc:`ConnectionLoss` if there is no connection open, or
             possibly a :exc:`socket.error` if there's a problem with
             the connection used just for this command.
@@ -1033,17 +1037,27 @@ class KazooClient:
         .. versionadded:: 0.5
 
         """
+        if not isinstance(cmd, (bytes, bytearray)):
+            raise TypeError("cmd must be bytes or bytearray")
+
         if not self._live.is_set():
             raise ConnectionLoss("No connection to server")
 
-        sock_obj = self._connection._socket
-        assert sock_obj is not None
-        peer = sock_obj.getpeername()[:2]
+        try:
+            sock_obj = self._connection._socket
+            if sock_obj is None:
+                raise ConnectionLoss("No connection to server")
+            peer = sock_obj.getpeername()[:2]
+        except OSError as exc:
+            raise ConnectionLoss("No connection to server") from exc
+
         peer_host = peer[0]
+        timeout = self._session_timeout / 1000.0
+        deadline = time.monotonic() + timeout
         sock = self.handler.create_connection(
             peer,
             hostname=peer_host,
-            timeout=self._session_timeout / 1000.0,
+            timeout=timeout,
             use_ssl=self.use_ssl,
             ca=self.ca,
             certfile=self.certfile,
@@ -1052,10 +1066,32 @@ class KazooClient:
             verify_certs=self.verify_certs,
             check_hostname=self.check_hostname,
         )
-        sock.sendall(cmd)
-        result = sock.recv(8192)
-        sock.close()
-        return result.decode("utf-8", "replace")
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError("command timed out")
+            sock.settimeout(remaining)
+            sock.sendall(bytes(cmd))
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("command timed out")
+                sock.settimeout(remaining)
+                chunk = sock.recv(8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > self._MAX_COMMAND_RESPONSE_BYTES:
+                    raise KazooException(
+                        "Command response exceeds maximum size "
+                        f"({self._MAX_COMMAND_RESPONSE_BYTES} bytes)"
+                    )
+                chunks.append(chunk)
+        finally:
+            sock.close()
+        return b"".join(chunks).decode("utf-8", "replace")
 
     def server_version(self, retries: int = 3) -> tuple[int, ...]:
         """Get the version of the currently connected ZK server.
