@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import socket
+
 import pytest
 
 from kazoo.client import KazooClient
@@ -100,11 +102,19 @@ def test_ordered_host_selection() -> None:
     assert hosts == [("127.0.0.1", 9), ("127.0.0.2", 9)]
 
 
-def test_invalid_hostname() -> None:
+def test_invalid_hostname(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fail_getaddrinfo(*args: object, **kwargs: object) -> list[object]:
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fail_getaddrinfo)
     client = KazooClient(hosts="nosuchhost/a")
     timeout = client.handler.timeout_exception
-    with pytest.raises(timeout):
-        client.start(0.1)
+    try:
+        with pytest.raises(timeout):
+            client.start(0.1)
+    finally:
+        client.stop()
+        client.close()
 
 
 def test_another_invalid_hostname() -> None:

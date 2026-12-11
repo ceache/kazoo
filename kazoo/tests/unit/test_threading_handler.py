@@ -21,13 +21,19 @@ class TestThreadingHandler:
     def test_proper_threading(self) -> None:
         h = self._makeOne()
         h.start()
-        assert isinstance(h.event_object(), threading.Event)
+        try:
+            assert isinstance(h.event_object(), threading.Event)
+        finally:
+            h.stop()
 
     def test_matching_async(self) -> None:
         h = self._makeOne()
         h.start()
-        async_result = self._getAsync()
-        assert isinstance(h.async_result(), async_result)
+        try:
+            async_result = self._getAsync()
+            assert isinstance(h.async_result(), async_result)
+        finally:
+            h.stop()
 
     def test_exception_raising(self) -> None:
         h = self._makeOne()
@@ -49,22 +55,33 @@ class TestThreadingHandler:
             import resource
         except ImportError:
             pytest.skip("resource module unavailable on this platform")
-        try:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (4096, 4096))
-        except (OSError, ValueError):
-            pytest.skip("couldn't raise fd limit high enough")
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = 4096
+        raised = False
+        if soft < target:
+            if hard != resource.RLIM_INFINITY and hard < target:
+                pytest.skip("hard fd limit too low")
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+                raised = True
+            except (OSError, ValueError):
+                pytest.skip("couldn't raise fd limit high enough")
         fd = 0
         socks = []
-        while fd < 4000:
-            sock = create_tcp_socket(socket)
-            fd = sock.fileno()
-            socks.append(sock)
         h = self._makeOne()
-        h.start()
-        h.select(socks, [], [], 0)
-        h.stop()
-        for sock in socks:
-            sock.close()
+        try:
+            while fd < 4000:
+                sock = create_tcp_socket(socket)
+                fd = sock.fileno()
+                socks.append(sock)
+            h.start()
+            h.select(socks, [], [], 0)
+        finally:
+            h.stop()
+            for sock in socks:
+                sock.close()
+            if raised:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 class TestThreadingAsync:
@@ -85,24 +102,22 @@ class TestThreadingAsync:
         assert async_result.exception is None
 
     def test_callback_queued(self) -> None:
-        mock_handler = Mock()
-        mock_handler.completion_queue = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
 
         async_result.rawlink(lambda a: a)
         async_result.set("val")
 
-        assert mock_handler.completion_queue.put.called
+        assert mock_handler._enqueue_completions.called
 
     def test_set_exception(self) -> None:
-        mock_handler = Mock()
-        mock_handler.completion_queue = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
         async_result.rawlink(lambda a: a)
         async_result.set_exception(ImportError("Error occurred"))
 
         assert isinstance(async_result.exception, ImportError)
-        assert mock_handler.completion_queue.put.called
+        assert mock_handler._enqueue_completions.called
 
     def test_get_wait_while_setting(self) -> None:
         mock_handler = Mock()
@@ -263,7 +278,7 @@ class TestThreadingAsync:
         th.join()
 
     def test_linkage(self) -> None:
-        mock_handler = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
         cv = threading.Event()
 
@@ -281,14 +296,14 @@ class TestThreadingAsync:
 
         async_result.rawlink(add_on)
         async_result.set(b"fred")
-        assert mock_handler.completion_queue.put.called
+        assert mock_handler._enqueue_completions.called
         async_result.unlink(add_on)
         cv.wait()
         assert async_result.value == b"fred"
         th.join()
 
     def test_linkage_not_ready(self) -> None:
-        mock_handler = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
 
         lst = []
@@ -297,12 +312,12 @@ class TestThreadingAsync:
             lst.append(True)
 
         async_result.set("fred")
-        assert not mock_handler.completion_queue.called
+        assert not mock_handler._enqueue_completions.called
         async_result.rawlink(add_on)
-        assert mock_handler.completion_queue.put.called
+        assert mock_handler._enqueue_completions.called
 
     def test_link_and_unlink(self) -> None:
-        mock_handler = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
 
         lst = []
@@ -311,10 +326,10 @@ class TestThreadingAsync:
             lst.append(True)
 
         async_result.rawlink(add_on)
-        assert not mock_handler.completion_queue.put.called
+        assert not mock_handler._enqueue_completions.called
         async_result.unlink(add_on)
         async_result.set("fred")
-        assert not mock_handler.completion_queue.put.called
+        assert not mock_handler._enqueue_completions.called
 
     def test_captured_exception(self) -> None:
         from kazoo.handlers.utils import capture_exceptions
@@ -334,7 +349,7 @@ class TestThreadingAsync:
     def test_no_capture_exceptions(self) -> None:
         from kazoo.handlers.utils import capture_exceptions
 
-        mock_handler = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
 
         lst = []
@@ -350,12 +365,12 @@ class TestThreadingAsync:
 
         regular_function()
 
-        assert not mock_handler.completion_queue.put.called
+        assert not mock_handler._enqueue_completions.called
 
     def test_wraps(self) -> None:
         from kazoo.handlers.utils import wrap
 
-        mock_handler = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
 
         lst = []
@@ -370,7 +385,7 @@ class TestThreadingAsync:
             return "hello"
 
         assert regular_function() == "hello"
-        assert mock_handler.completion_queue.put.called
+        assert mock_handler._enqueue_completions.called
         assert async_result.get() == "hello"
 
     def test_multiple_callbacks(self) -> None:
@@ -378,13 +393,152 @@ class TestThreadingAsync:
         mockback2 = Mock(name="mockback2")
         handler = self._makeHandler()
         handler.start()
-
-        async_result = self._makeOne(handler)
-        async_result.rawlink(mockback1)
-        async_result.rawlink(mockback2)
-        async_result.set("howdy")
-        async_result.wait()
-        handler.stop()
+        try:
+            async_result = self._makeOne(handler)
+            async_result.rawlink(mockback1)
+            async_result.rawlink(mockback2)
+            async_result.set("howdy")
+            assert async_result.wait(timeout=5.0) is True
+        finally:
+            handler.stop()
 
         mockback2.assert_called_once_with(async_result)
         mockback1.assert_called_once_with(async_result)
+
+    def test_inline_callback_exception_on_stopped_handler_is_isolated(
+        self,
+    ) -> None:
+        handler = self._makeHandler()
+        assert handler.running is False
+
+        seen: list[str] = []
+
+        def bad_cb(_res: AsyncResult) -> None:
+            seen.append("bad")
+            raise RuntimeError("boom")
+
+        def good_cb(_res: AsyncResult) -> None:
+            seen.append("good")
+
+        async_result = self._makeOne(handler)
+        async_result.rawlink(bad_cb)
+        async_result.rawlink(good_cb)
+        # Must not propagate and must still invoke subsequent callbacks.
+        async_result.set_exception(RuntimeError("closed"))
+        assert seen == ["bad", "good"]
+
+    def test_rawlink_after_set_does_not_refire_prior_callbacks(self) -> None:
+        handler = self._makeHandler()
+        seen: list[str] = []
+
+        def cb1(_res: AsyncResult) -> None:
+            seen.append("cb1")
+
+        def cb2(_res: AsyncResult) -> None:
+            seen.append("cb2")
+
+        async_result = self._makeOne(handler)
+        async_result.rawlink(cb1)
+        async_result.set("val")
+        assert seen == ["cb1"]
+        assert async_result._callbacks is None
+
+        async_result.rawlink(cb2)
+        assert seen == ["cb1", "cb2"]
+        assert async_result._callbacks is None
+
+    def test_double_set_and_set_exception_are_noops(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import logging
+
+        handler = self._makeHandler()
+        calls: list[Any] = []
+
+        # set() followed by set() and set_exception()
+        ar1 = self._makeOne(handler)
+        ar1.rawlink(lambda res: calls.append(res.value))
+        with caplog.at_level(logging.DEBUG, logger="kazoo.handlers.utils"):
+            ar1.set("first")
+            ar1.set("second")
+            ar1.set_exception(RuntimeError("late"))
+
+        assert ar1.get_nowait() == "first"
+        assert ar1.exception is None
+        assert calls == ["first"]
+        assert "ignoring set()" in caplog.text
+        assert "ignoring set_exception()" in caplog.text
+
+        # set_exception() followed by set_exception() and set()
+        caplog.clear()
+        calls.clear()
+        ar2 = self._makeOne(handler)
+        ar2.rawlink(lambda res: calls.append(res.exception))
+        first_err = ValueError("initial")
+        with caplog.at_level(logging.DEBUG, logger="kazoo.handlers.utils"):
+            ar2.set_exception(first_err)
+            ar2.set_exception(RuntimeError("duplicate"))
+            ar2.set("late-value")
+
+        assert ar2.exception is first_err
+        with pytest.raises(ValueError, match="initial"):
+            ar2.get_nowait()
+        assert calls == [first_err]
+        assert "ignoring set_exception()" in caplog.text
+        assert "ignoring set()" in caplog.text
+
+    def test_stopped_handler_inline_callback_runs_off_lock(self) -> None:
+        handler = self._makeHandler()
+        assert handler.running is False
+
+        async_result = self._makeOne(handler)
+        entered = threading.Event()
+        unblock = threading.Event()
+        other_thread_got: list[Any] = []
+
+        def inline_cb(_res: AsyncResult) -> None:
+            entered.set()
+            # Another thread must be able to acquire _condition / call get()
+            # while this inline callback is running.
+            assert unblock.wait(timeout=5.0)
+
+        async_result.rawlink(inline_cb)
+
+        def reader() -> None:
+            assert entered.wait(timeout=5.0)
+            other_thread_got.append(async_result.get(timeout=5.0))
+            unblock.set()
+
+        t = threading.Thread(target=reader)
+        t.start()
+        try:
+            async_result.set("done")
+        finally:
+            unblock.set()
+            t.join(timeout=5.0)
+
+        assert other_thread_got == ["done"]
+
+        # Same check when rawlink() is called after set() on a stopped handler.
+        entered2 = threading.Event()
+        unblock2 = threading.Event()
+        other_thread_got2: list[Any] = []
+
+        def late_cb(_res: AsyncResult) -> None:
+            entered2.set()
+            assert unblock2.wait(timeout=5.0)
+
+        def reader2() -> None:
+            assert entered2.wait(timeout=5.0)
+            other_thread_got2.append(async_result.get(timeout=5.0))
+            unblock2.set()
+
+        t2 = threading.Thread(target=reader2)
+        t2.start()
+        try:
+            async_result.rawlink(late_cb)
+        finally:
+            unblock2.set()
+            t2.join(timeout=5.0)
+
+        assert other_thread_got2 == ["done"]

@@ -2,54 +2,132 @@
 
 from __future__ import annotations
 
-import atexit
 import logging
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
-# FIXME This is messy.
-# We don't want to force the user to install gevent, so we need to handle the
-# case where it's not available, but there should be a cleaner we of doing this
-# than by importing all of gevent and ignoring all the import errors.
 import gevent
 import gevent.event
+import gevent.hub
 import gevent.queue
 import gevent.selectors
 import gevent.thread
+import greenlet
 from gevent import socket
-from gevent.lock import RLock, Semaphore
+from gevent.lock import RLock
 
 from kazoo.handlers import utils
+from kazoo.handlers._base import _SequentialHandlerBase
 from kazoo.handlers.utils import selector_select
 
 if TYPE_CHECKING:
-    from gevent import Greenlet
-
-    from kazoo.interfaces import FdLike, Lockable, Socket
-    from kazoo.protocol.states import Callback
+    from kazoo.interfaces import (
+        Event,
+        FdLike,
+        Lockable,
+        ReentrantLock,
+        Socket,
+        SpawnedFunc,
+    )
 
 _using_libevent = gevent.__version__.startswith("0.")
 
 log = logging.getLogger(__name__)
 
 
-_STOP = object()
+class _GeventRLock(RLock):
+    """Gevent RLock accepting Python's ``timeout=-1`` sentinel."""
 
-AsyncResult = gevent.event.AsyncResult
+    __slots__ = ()
 
-# The following would be great typenames, but python3.8 complains about type
-# objects not being indexable.
-# GCallback = Callable[..., None]
-# Worker = Greenlet[..., Any]
-# CallbackQueue = gevent.queue.Queue[Callable[..., None]]
+    def acquire(
+        self, blocking: bool = True, timeout: float | None = -1
+    ) -> bool:
+        if timeout == -1:
+            timeout = None
+        elif not blocking and timeout is not None:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        elif timeout is not None and not (timeout >= 0):
+            raise ValueError("timeout value must be strictly positive")
+        return bool(super().acquire(blocking=blocking, timeout=timeout))
 
 
-class SequentialGeventHandler:
+def _is_gevent_waiter(callback: Any) -> bool:
+    """Return True if *callback* is an internal gevent waiter or switch."""
+    if isinstance(callback, gevent.hub.Waiter):
+        return True
+    owner = getattr(callback, "__self__", None)
+    return getattr(callback, "__name__", None) == "switch" and isinstance(
+        owner, (greenlet.greenlet, gevent.hub.Waiter)
+    )
+
+
+class AsyncResult(gevent.event.AsyncResult):  # type: ignore[type-arg]
+    """Gevent AsyncResult dispatching :meth:`rawlink` callbacks through the
+    handler's completion queue."""
+
+    __slots__ = ("_handler", "_callbacks")
+
+    def __init__(self, handler: SequentialGeventHandler | None = None) -> None:
+        super().__init__()
+        self._handler = handler
+        self._callbacks: list[Callable[[Any], Any]] | None = None
+
+    def _flush_callbacks(self) -> None:
+        callbacks = self._callbacks
+        self._callbacks = None
+        if callbacks:
+            self._do_callbacks(callbacks)
+
+    def set(self, value: Any = None) -> None:
+        if self.ready():
+            log.debug("AsyncResult already settled; ignoring set()")
+            return
+        super().set(value)
+        self._flush_callbacks()
+
+    set_result = set
+
+    def set_exception(self, exception: Any, exc_info: Any = None) -> None:
+        if self.ready():
+            log.debug("AsyncResult already settled; ignoring set_exception()")
+            return
+        super().set_exception(exception, exc_info=exc_info)
+        self._flush_callbacks()
+
+    def rawlink(self, callback: Callable[[Any], Any], /) -> None:
+        if _is_gevent_waiter(callback):
+            super().rawlink(callback)
+            return
+        if self.ready():
+            self._do_callbacks([callback])
+            return
+        if self._callbacks is None:
+            self._callbacks = [callback]
+        elif callback not in self._callbacks:
+            self._callbacks.append(callback)
+
+    def unlink(self, callback: Callable[[Any], Any], /) -> None:
+        if _is_gevent_waiter(callback):
+            super().unlink(callback)
+            return
+        if self.ready():
+            return
+        if self._callbacks is not None and callback in self._callbacks:
+            self._callbacks.remove(callback)
+
+    def _do_callbacks(self, callbacks: list[Callable[[Any], Any]]) -> None:
+        utils.dispatch_async_callbacks(self._handler, self, callbacks)
+
+
+class SequentialGeventHandler(_SequentialHandlerBase):
     """Gevent handler for sequentially executing callbacks.
 
     This handler executes callbacks in a sequential manner. A queue is
     created for each of the callback events, so that each type of event
-    has its callback type run sequentially.
+    has its callback type run sequentially. These are split into two
+    queues, one for watch events and one for async result completion
+    callbacks.
 
     Each queue type has a greenlet worker that pulls the callback event
     off the queue and runs it in the order the client sees it.
@@ -58,10 +136,16 @@ class SequentialGeventHandler:
     re-establishment should the connection be lost during a Zookeeper
     client call.
 
-    Watch callbacks should avoid blocking behavior as the next callback
-    of that type won't be run until it completes. If you need to block,
-    spawn a new greenlet and return immediately so callbacks can
-    proceed.
+    Watch and completion callbacks should avoid blocking behavior as
+    the next callback of that type won't be run until it completes. If
+    you need to block, spawn a new greenlet and return immediately so
+    callbacks can proceed.
+
+    .. note::
+
+        Completion callbacks can block to wait on Zookeeper calls, but
+        no other completion callbacks will execute until the callback
+        returns.
 
     """
 
@@ -72,78 +156,18 @@ class SequentialGeventHandler:
 
     def __init__(self) -> None:
         """Create a :class:`SequentialGeventHandler` instance"""
-        self.callback_queue: gevent.queue.Queue[Callable[..., None]] = (
-            self.queue_impl()
-        )
-        self._running = False
-        self._async = None
-        self._state_change = Semaphore()
-        self._workers: list[Greenlet[..., Any]] = []
-
-    @property
-    def running(self) -> bool:
-        return self._running
+        super().__init__()
 
     class timeout_exception(gevent.Timeout):
-        def __init__(self, msg: Any):
+        def __init__(self, msg: Any = None):
             gevent.Timeout.__init__(self, exception=msg)
 
-    def _create_greenlet_worker(
-        self, queue: gevent.queue.Queue[Callable[..., None]]
-    ) -> Greenlet[..., Any]:
-        def greenlet_worker() -> None:
-            while True:
-                try:
-                    func = queue.get()
-                    try:
-                        if func is _STOP:
-                            break
-                        func()
-                    except Exception as exc:
-                        log.warning("Exception in worker greenlet")
-                        log.exception(exc)
-                    finally:
-                        del func  # release before possible idle
-                except self.queue_empty:
-                    continue
+    def _current_worker(self) -> Any:
+        return gevent.getcurrent()
 
-        return gevent.spawn(greenlet_worker)
-
-    def start(self) -> None:
-        """Start the greenlet workers."""
-        with self._state_change:
-            if self._running:
-                return
-
-            self._running = True
-
-            # Spawn our worker greenlets, we have
-            # - A callback worker for watch events to be called
-            # FIXME Why the loop?
-            for queue in (self.callback_queue,):
-                w = self._create_greenlet_worker(queue)
-                self._workers.append(w)
-            atexit.register(self.stop)
-
-    def stop(self) -> None:
-        """Stop the greenlet workers and empty all queues."""
-        with self._state_change:
-            if not self._running:
-                return
-
-            self._running = False
-
-            for queue in (self.callback_queue,):
-                queue.put(cast("Callable[..., None]", _STOP))
-
-            while self._workers:
-                worker = self._workers.pop()
-                worker.join()
-
-            # Clear the queues
-            self.callback_queue = self.queue_impl()  # pragma: nocover
-
-            atexit.unregister(self.stop)
+    def yield_control(self) -> None:
+        """Yield to the gevent hub so sibling greenlets can make progress."""
+        gevent.sleep(0)
 
     def select(
         self, *args: Any, **kwargs: Any
@@ -166,9 +190,9 @@ class SequentialGeventHandler:
     def create_socket_pair(self) -> tuple[Socket, Socket]:
         return utils.create_socket_pair(socket)
 
-    def event_object(self) -> gevent.event.Event:
+    def event_object(self) -> Event:
         """Create an appropriate Event object"""
-        return gevent.event.Event()
+        return cast("Event", gevent.event.Event())
 
     def lock_object(self) -> Lockable:
         """Create an appropriate Lock object"""
@@ -177,32 +201,22 @@ class SequentialGeventHandler:
             gevent.thread.allocate_lock(),  # type: ignore[no-untyped-call]
         )
 
-    def rlock_object(self) -> RLock:
+    def rlock_object(self) -> ReentrantLock:
         """Create an appropriate RLock object"""
-        return RLock()
+        return _GeventRLock()
 
-    def async_result(self) -> AsyncResult[Any]:
+    def async_result(self) -> AsyncResult:
         """Create a :class:`AsyncResult` instance
 
-        The :class:`AsyncResult` instance will have its completion
-        callbacks executed in the thread the
-        :class:`SequentialGeventHandler` is created in (which should be
-        the gevent/main thread).
+        Completion callbacks registered with :meth:`~AsyncResult.rawlink`
+        are dispatched sequentially through this handler's
+        ``completion_queue`` worker greenlet while the handler is running.
 
         """
-        return AsyncResult()
+        return AsyncResult(self)
 
     def spawn(
-        self, func: Any, *args: Any, **kwargs: Any
+        self, func: SpawnedFunc, *args: Any, **kwargs: Any
     ) -> gevent.Greenlet[..., Any]:
         """Spawn a function to run asynchronously"""
         return gevent.spawn(func, *args, **kwargs)
-
-    def dispatch_callback(self, callback: Callback) -> None:
-        """Dispatch to the callback object
-
-        The callback is put on separate queues to run depending on the
-        type as documented for the :class:`SequentialGeventHandler`.
-
-        """
-        self.callback_queue.put(lambda: callback.func(*callback.args))
