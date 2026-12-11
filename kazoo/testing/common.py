@@ -39,7 +39,7 @@ from packaging import (
 import kazoo.client
 from kazoo.client import KazooClient
 from kazoo.interfaces import Event
-from kazoo.protocol.connection import (
+from kazoo.protocol.session import (
     _CONNECTION_DROP,
     _SESSION_EXPIRED,
 )
@@ -505,7 +505,7 @@ class ZkEnsemble:
 
         client.add_listener(watch_loss)
         try:
-            client._call(break_event, None)  # type: ignore[arg-type]
+            client._call(break_event, None)
 
             lost.wait(5)
             if not lost.is_set():

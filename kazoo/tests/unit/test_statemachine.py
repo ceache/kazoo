@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 import threading
 import types
 from dataclasses import FrozenInstanceError
@@ -9,6 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from kazoo.client import KazooClient
 from kazoo.exceptions import (
     AuthFailedError,
     ConfigurationError,
@@ -18,6 +20,7 @@ from kazoo.exceptions import (
     SASLException,
     SessionExpiredError,
 )
+from kazoo.handlers.threading import SequentialThreadingHandler
 from kazoo.loggingsupport import BLATHER
 from kazoo.protocol import sasl as sasl_mod
 from kazoo.protocol.framing import FrameDecoder
@@ -25,6 +28,7 @@ from kazoo.protocol.sasl import SASLConfig, SASLExchange
 from kazoo.protocol.serialization import (
     SASL,
     AddWatch,
+    Auth,
     AuthResponse,
     Connect,
     GetChildren,
@@ -32,6 +36,7 @@ from kazoo.protocol.serialization import (
     PingResponse,
     RemoveWatches,
     ReplyHeader,
+    ReservedXID,
     ResponsePacket,
     SASLResponse,
     int_int_long_struct,
@@ -800,6 +805,39 @@ class TestPureTransitionMatrix:
         next_state, effects = transition(state, SessionClosedEvent())
         assert next_state == Inactive()
 
+    def test_closing_session_expired_emits_lost_once_and_fails_with_expired(
+        self,
+    ) -> None:
+        client = KazooClient(hosts="127.0.0.1:2181")
+        seen: list[KazooState] = []
+        client.add_listener(seen.append)
+
+        client._state_machine.state = Handshaking(
+            host="127.0.0.1", port=2181, num_hosts=1
+        )
+        client.send_event(
+            ConnectResponseReceived(Connect(0, 0, 10000, 42, b"pwd", False))
+        )
+        assert seen == [KazooState.CONNECTED]
+
+        pending_ar = client.handler.async_result()
+        client._request_manager.enqueue(GetData("/x", None), pending_ar)
+
+        # Graceful stop enters Closing.
+        client.send_event(CloseRequested())
+        assert isinstance(client.state_machine, Closing)
+
+        # Expiry during Closing fails pending with SessionExpiredError,
+        # moves directly to Inactive, and emits LOST once.
+        client.send_event(SessionExpiredEvent(session_id=42))
+        assert isinstance(client.state_machine, Inactive)
+        assert isinstance(pending_ar.exception, SessionExpiredError)
+
+        # Follow-up SessionClosedEvent from zk_loop exit must not re-emit LOST.
+        client.send_event(SessionClosedEvent())
+        assert isinstance(client.state_machine, Inactive)
+        assert seen == [KazooState.CONNECTED, KazooState.LOST]
+
     def test_connect_timeout_respects_one_second_floor(self) -> None:
         # 20-host ensemble with 10s session timeout -> floored to 1.0s
         hs_state, hs_eff = transition(
@@ -1252,6 +1290,485 @@ class TestSASLConfigAndExchange:
                 ),
             )
         assert sasl_info.value is direct_sasl
+
+
+class TestClientStateMachineDriver:
+    def test_client_initial_dataclass_state(self) -> None:
+        client = KazooClient()
+        assert client.state_machine == Inactive()
+        assert client.client_state == KeeperState.CLOSED
+        assert client.state == KazooState.LOST
+
+    def test_reentrant_send_event_in_listener_does_not_deadlock(self) -> None:
+        client = KazooClient()
+        observed_states: list[KazooState] = []
+
+        def reentrant_listener(state: KazooState) -> None:
+            observed_states.append(state)
+            if state == KazooState.CONNECTED:
+                # Re-entrantly inject a ConnectionLostEvent inside the listener
+                client.send_event(ConnectionLostEvent(reason="simulated drop"))
+
+        client.add_listener(reentrant_listener)
+        client._state_machine.state = Handshaking(
+            host="127.0.0.1", port=2181, num_hosts=1
+        )
+        client.send_event(
+            ConnectResponseReceived(
+                connect_result=Connect(0, 0, 10000, 100, b"pwd", False)
+            )
+        )
+
+        # Both transitions must have processed sequentially without deadlock
+        assert observed_states == [
+            KazooState.CONNECTED,
+            KazooState.SUSPENDED,
+        ]
+        assert isinstance(client.state_machine, Suspended)
+        assert client.state == KazooState.SUSPENDED
+        assert not client.connected
+
+    def test_cross_thread_close_waits_and_survives_effect_exception(
+        self,
+    ) -> None:
+        """Cross-thread CloseRequested waits for effect and is not lost."""
+        import threading
+
+        handler = SequentialThreadingHandler()
+        entered_effect = threading.Event()
+        release_effect = threading.Event()
+        events_executed: list[str] = []
+
+        def executor(effect: SideEffect) -> None:
+            if isinstance(effect, SendConnectPacket):
+                events_executed.append("connect_start")
+                entered_effect.set()
+                release_effect.wait(timeout=2.0)
+                raise ConnectionDropped("connect failed")
+            if isinstance(effect, StopConnectionLoop):
+                events_executed.append("loop_stopped")
+
+        driver = StateMachineDriver(
+            executor,
+            lock=handler.rlock_object(),
+            initial_state=Connecting(host="127.0.0.1", port=2181),
+        )
+
+        connect_exc: list[BaseException] = []
+
+        def run_connect() -> None:
+            try:
+                driver.send_event(SocketConnected(host="127.0.0.1", port=2181))
+            except BaseException as exc:
+                connect_exc.append(exc)
+
+        t_connect = threading.Thread(target=run_connect)
+        t_connect.start()
+        assert entered_effect.wait(timeout=2.0)
+
+        close_done = threading.Event()
+
+        def run_close() -> None:
+            driver.send_event(CloseRequested())
+            close_done.set()
+
+        t_close = threading.Thread(target=run_close)
+        t_close.start()
+
+        # Cross-thread CloseRequested must block until active effect finishes
+        assert not close_done.wait(timeout=0.05)
+
+        release_effect.set()
+        t_connect.join(timeout=2.0)
+        t_close.join(timeout=2.0)
+
+        assert len(connect_exc) == 1
+        assert isinstance(connect_exc[0], ConnectionDropped)
+        assert close_done.is_set()
+        assert events_executed == ["connect_start", "loop_stopped"]
+        assert isinstance(driver.state, Inactive)
+        assert driver.state.is_connecting_allowed is False
+
+    def test_wakeup_stays_registered_and_drains_during_handshaking(
+        self,
+    ) -> None:
+        client = KazooClient()
+        conn = client._connection
+        s_zk_a, s_zk_b = socket.socketpair()
+        s_wk_a, s_wk_b = socket.socketpair()
+        try:
+            s_wk_a.setblocking(False)
+            conn._selector = client.handler.create_selector()
+            conn._socket = s_zk_a
+            conn._read_sock = s_wk_a
+            conn._write_sock = s_wk_b
+            conn._setup_selector()
+
+            client.send_event(StartRequested())
+            client.send_event(
+                ConnectAttemptStarted(host="127.0.0.1", port=2181)
+            )
+            s_wk_b.send(b"\0")
+            assert conn._select(timeout=0.0) == {"wakeup"}
+
+            # Dispatching wakeup drains the stray byte directly while keeping
+            # wakeup registered so client.stop() can always interrupt select().
+            conn._dispatch_ready_events({"wakeup"})
+            assert conn._wakeup_registered is True
+            assert conn._select(timeout=0.0) == set()
+        finally:
+            conn._close_selector()
+            s_zk_a.close()
+            s_zk_b.close()
+            s_wk_a.close()
+            s_wk_b.close()
+
+    def test_select_respects_ssl_pending_bytes(self) -> None:
+        client = KazooClient()
+        conn = client._connection
+        s_zk_a, s_zk_b = socket.socketpair()
+        s_wk_a, s_wk_b = socket.socketpair()
+        try:
+
+            class FakeSSLSocket:
+                def fileno(self) -> int:
+                    return s_zk_a.fileno()
+
+                def pending(self) -> int:
+                    return 64
+
+            fake_ssl = FakeSSLSocket()
+            conn._selector = client.handler.create_selector()
+            conn._socket = fake_ssl  # type: ignore[assignment]
+            conn._ssl_socket = fake_ssl  # type: ignore[assignment]
+            conn._read_sock = s_wk_a
+            conn._setup_selector()
+
+            # Even with nothing written to s_zk_b, pending() > 0 makes
+            # "zk_socket" ready immediately without waiting for timeout
+            ready = conn._select(timeout=5.0)
+            assert ready == {"zk_socket"}
+        finally:
+            conn._close_selector()
+            s_zk_a.close()
+            s_zk_b.close()
+            s_wk_a.close()
+            s_wk_b.close()
+
+    def test_read_socket_auth_xid_resolves_pending_add_auth_promise_success(
+        self,
+    ) -> None:
+        client = KazooClient()
+        client._state_machine.state = Connected(host="127.0.0.1", port=2181)
+        conn = client._connection
+        async_result = client.handler.async_result()
+        client._request_manager.record_pending(
+            Auth(0, "digest", "u:p"), async_result, ReservedXID.AUTH
+        )
+
+        conn._read_packet = (  # type: ignore[method-assign]
+            lambda timeout=None, **kw: AuthResponse(zxid=10, err=0)
+        )
+
+        conn._read_socket()
+        assert len(client._request_manager.auth_pending) == 0
+        assert async_result.successful() is True
+        assert async_result.get() is True
+
+    def test_read_socket_auth_xid_resolves_pending_add_auth_promise_failure(
+        self,
+    ) -> None:
+        client = KazooClient()
+        client._state_machine.state = Authenticating(
+            stage=AuthStage.INITIAL_AUTH, host="127.0.0.1", port=2181
+        )
+        conn = client._connection
+        async_result = client.handler.async_result()
+        client._request_manager.record_pending(
+            Auth(0, "digest", "u:p"), async_result, ReservedXID.AUTH
+        )
+
+        # err=-115 (AuthFailed)
+        conn._read_packet = (  # type: ignore[method-assign]
+            lambda timeout=None, **kw: AuthResponse(zxid=10, err=-115)
+        )
+
+        with pytest.raises(AuthFailedError) as exc_info:
+            conn._read_socket()
+        assert len(client._request_manager.auth_pending) == 0
+        assert async_result.successful() is False
+        with pytest.raises(AuthFailedError):
+            async_result.get()
+        from kazoo.protocol.session import _exception_to_event
+
+        mapped = _exception_to_event(
+            exc_info.value, client._session_id, None, conn.logger
+        )
+        assert mapped is not None
+        client.send_event(mapped[0])
+        assert isinstance(client.state_machine, AuthFailed)
+
+    def test_sasl_connection_dropped_retries_next_host(
+        self,
+    ) -> None:
+        client = KazooClient(
+            sasl_options={
+                "mechanism": "PLAIN",
+                "username": "u",
+                "password": "p",
+            }
+        )
+        client._connection._start_sasl = (  # type: ignore[method-assign]
+            lambda host: None
+        )
+        client._state_machine.state = Handshaking(
+            host="127.0.0.1", port=2181, num_hosts=1, has_sasl=True
+        )
+        client.send_event(
+            ConnectResponseReceived(
+                connect_result=Connect(0, 0, 10000, 1, b"pwd", False)
+            )
+        )
+        assert isinstance(client.state_machine, Authenticating)
+        assert client.state_machine.stage == AuthStage.SASL
+        client.send_event(
+            ConnectionLostEvent(reason="Connection reset by peer")
+        )
+        assert isinstance(client.state_machine, Connecting)
+        assert client.state_machine.is_connecting_allowed is True
+        assert client.state_machine.is_terminal is False
+
+    def test_handshake_timeout_suspended_reconnect_lost_delivery(
+        self,
+    ) -> None:
+        client = KazooClient(hosts="127.0.0.1:2181")
+        mock_sock = MagicMock()
+        mock_sock.send.side_effect = lambda v: len(v)
+        client._connection._socket = mock_sock
+        seen: list[KazooState] = []
+        client.add_listener(lambda s: seen.append(s))
+
+        # Establish session
+        client._state_machine.state = Handshaking(
+            host="127.0.0.1", port=2181, num_hosts=1
+        )
+        client.send_event(
+            ConnectResponseReceived(Connect(0, 0, 10000, 42, b"pwd", False))
+        )
+        assert client.state == KazooState.CONNECTED
+        assert seen == [KazooState.CONNECTED]
+
+        # Drop connection -> transitions to Suspended
+        client.send_event(ConnectionLostEvent(reason="network partition"))
+        assert client.state == KazooState.SUSPENDED
+        assert seen == [KazooState.CONNECTED, KazooState.SUSPENDED]
+
+        # Reconnect attempt starts, socket connects -> Handshaking with
+        # kazoo_state=SUSPENDED
+        client.send_event(ConnectAttemptStarted(host="127.0.0.1", port=2181))
+        client._connection._socket = mock_sock
+        client.send_event(
+            SocketConnected(host="127.0.0.1", port=2181, session_id=42)
+        )
+        assert isinstance(client.state_machine, Handshaking)
+        assert client.state == KazooState.SUSPENDED
+
+        # Handshake times out: must remain Suspended, not silently drop to LOST
+        client.send_event(
+            ConnectionLostEvent(reason="socket time-out during handshake")
+        )
+        assert isinstance(client.state_machine, Suspended)
+        assert client.state == KazooState.SUSPENDED
+        assert seen == [KazooState.CONNECTED, KazooState.SUSPENDED]
+
+        # Server subsequently reports session expired
+        client.send_event(SessionExpiredEvent(session_id=42))
+        assert isinstance(client.state_machine, ExpiredSession)
+        assert client.state == KazooState.LOST
+        # Exactly one LOST notification delivered
+        assert seen == [
+            KazooState.CONNECTED,
+            KazooState.SUSPENDED,
+            KazooState.LOST,
+        ]
+
+    def test_sasl_timeout_suspended_reconnect_lost_delivery(self) -> None:
+        client = KazooClient(hosts="127.0.0.1:2181")
+        mock_sock = MagicMock()
+        mock_sock.send.side_effect = lambda v: len(v)
+        client._connection._socket = mock_sock
+        seen: list[KazooState] = []
+        client.add_listener(lambda s: seen.append(s))
+        client._state_machine.state = Handshaking(
+            host="127.0.0.1", port=2181, session_id=42
+        )
+        client.send_event(
+            ConnectResponseReceived(Connect(0, 0, 10000, 42, b"pwd", False))
+        )
+        assert client.state == KazooState.CONNECTED
+        assert seen == [KazooState.CONNECTED]
+
+        # Drop connection -> transitions to Suspended
+        client.send_event(ConnectionLostEvent(reason="network partition"))
+        assert client.state == KazooState.SUSPENDED
+        assert seen == [KazooState.CONNECTED, KazooState.SUSPENDED]
+
+        # Reconnect starts SASL negotiation -> Authenticating(SASL)
+        # with kazoo_state=SUSPENDED
+        client.send_event(ConnectAttemptStarted(host="127.0.0.1", port=2181))
+        client._connection._socket = mock_sock
+        client.send_event(
+            SocketConnected(host="127.0.0.1", port=2181, session_id=42)
+        )
+        client._state_machine.state = Authenticating(
+            stage=AuthStage.SASL,
+            host="127.0.0.1",
+            port=2181,
+            session_id=42,
+            kazoo_state=KazooState.SUSPENDED,
+        )
+        assert client.state == KazooState.SUSPENDED
+
+        # SASL times out: must remain Suspended, not drop to LOST
+        client.send_event(
+            ConnectionLostEvent(reason="socket time-out during authentication")
+        )
+        assert isinstance(client.state_machine, Suspended)
+        assert client.state == KazooState.SUSPENDED
+        assert seen == [KazooState.CONNECTED, KazooState.SUSPENDED]
+
+        # Server subsequently reports session expired
+        client.send_event(SessionExpiredEvent(session_id=42))
+        assert isinstance(client.state_machine, ExpiredSession)
+        assert client.state == KazooState.LOST
+        assert seen == [
+            KazooState.CONNECTED,
+            KazooState.SUSPENDED,
+            KazooState.LOST,
+        ]
+
+    def test_driver_discards_queued_events_on_effect_failure(
+        self,
+    ) -> None:
+        class BoomError(Exception):
+            pass
+
+        def reentrant_exploding_executor(effect: SideEffect) -> None:
+            if isinstance(effect, CloseSocket):
+                # Real re-entrant call queues the event because driver is
+                # actively processing
+                driver.send_event(
+                    SASLChallengeReceived(challenge=b"challenge_data")
+                )
+            elif isinstance(effect, LogStateTransition):
+                raise BoomError("Effect failed")
+
+        handler = SequentialThreadingHandler()
+        driver = StateMachineDriver(
+            reentrant_exploding_executor, lock=handler.rlock_object()
+        )
+        driver.state = Authenticating(
+            stage=AuthStage.SASL, host="127.0.0.1", port=2181
+        )
+
+        # When effect raises BoomError, queued events must be discarded
+        with pytest.raises(BoomError):
+            driver.send_event(ConnectionLostEvent(reason="boom"))
+
+        assert len(driver._event_queue) == 0
+        assert driver._processing_events is False
+
+        # Next event succeeds without replaying the discarded event
+        driver.send_event(ConnectionLostEvent())
+        assert isinstance(driver.state, Connecting)
+
+    def test_driver_without_lock_serializes_reentrant_events(self) -> None:
+        """StateMachineDriver works with lock=None (no IHandler dependency)."""
+        seen: list[str] = []
+
+        def executor(effect: SideEffect) -> None:
+            if isinstance(effect, SendConnectPacket):
+                seen.append("connect")
+                driver.send_event(ConnectionLostEvent(reason="reentrant"))
+            elif isinstance(effect, CloseSocket):
+                seen.append("close")
+
+        driver = StateMachineDriver(executor, initial_state=Connecting())
+        driver.send_event(SocketConnected(host="127.0.0.1", port=2181))
+        assert seen == ["connect", "close"]
+        assert isinstance(driver.state, Connecting)
+
+    def test_inactive_absorbs_late_events(self) -> None:
+        inactive = Inactive()
+        for event in (
+            SessionExpiredEvent(session_id=1),
+            AuthFailedEvent(),
+            SASLChallengeReceived(challenge=b"late"),
+            SASLCompleted(),
+            AuthPacketCompleted(),
+            ConnectionLostEvent(),
+        ):
+            next_state, effects = transition(inactive, event)
+            assert isinstance(next_state, Inactive)
+            assert effects == ()
+
+    def test_execute_effect_session_established_resets_retry(
+        self,
+    ) -> None:
+        client = KazooClient()
+        conn = client._connection
+        mock_retry = MagicMock()
+        conn._current_retry = mock_retry
+        assert client.state_machine.is_connected is False
+
+        client._state_machine.state = Handshaking(
+            host="127.0.0.1", port=2181, num_hosts=1
+        )
+        client.send_event(
+            ConnectResponseReceived(
+                connect_result=Connect(0, 0, 10000, 1, b"pwd", False)
+            )
+        )
+        assert client.state_machine.is_connected is True
+        mock_retry.reset.assert_called_once()
+
+    def test_execute_effect_stop_connection_loop(self) -> None:
+        client = KazooClient()
+        conn = client._connection
+        client.send_event(StartRequested())
+        assert conn._is_terminal is False
+
+        client.send_event(SessionClosedEvent())
+        assert conn._is_terminal is True
+
+    def test_execute_effect_update_session_data(self) -> None:
+        client = KazooClient()
+        client._execute_effect(
+            UpdateSessionData(
+                session_id=888,
+                session_passwd=b"mysecret",
+            )
+        )
+        assert client._session_id == 888
+        assert client._session_passwd == b"mysecret"
+
+    def test_execute_effect_configure_timeouts(self) -> None:
+        client = KazooClient()
+        conn = client._connection
+        conn.execute_effect(
+            ConfigureTimeouts(read_timeout=8.0, connect_timeout=4.0)
+        )
+        assert conn._read_timeout == 8.0
+        assert conn._connect_timeout == 4.0
+
+    def test_execute_effect_configure_ro_mode(self) -> None:
+        client = KazooClient()
+        conn = client._connection
+        assert bool(conn._ro_mode) is False
+        conn.execute_effect(ConfigureReadOnlyMode(read_only=True))
+        assert bool(conn._ro_mode) is True
+        conn.execute_effect(ConfigureReadOnlyMode(read_only=False))
+        assert bool(conn._ro_mode) is False
 
 
 class TestFrameDecoderAndRequestManager:
@@ -2004,3 +2521,56 @@ def test_statemachine_credential_fields_omitted_from_repr() -> None:
         SendAuthPacket(scheme="digest", credential=secret_str).credential
         == secret_str
     )
+
+
+def test_request_failures_run_off_dispatch_lock_before_lost_listeners() -> (
+    None
+):
+    """FailPendingRequests and on-loop CloseSocket run callbacks off-lock."""
+    import threading
+
+    from kazoo.client import KazooClient
+    from kazoo.protocol.serialization import GetData
+
+    client = KazooClient(hosts="127.0.0.1:2181")
+    client._state_machine.state = Connected(host="127.0.0.1", port=2181)
+    client._last_notified_state = KazooState.CONNECTED
+
+    events_order: list[str] = []
+    lock_held_in_cb: list[bool] = []
+
+    def check_dispatch_lock_held() -> bool:
+        acquired: list[bool] = []
+
+        def probe() -> None:
+            got = client._state_machine._dispatch_lock.acquire(blocking=False)  # type: ignore[attr-defined]
+            if got:
+                client._state_machine._dispatch_lock.release()  # type: ignore[attr-defined]
+            acquired.append(got)
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(timeout=5.0)
+        return not acquired[0]
+
+    # Handler is stopped, so rawlink runs inline when set_exception() fires.
+    async_obj = client.handler.async_result()
+    async_obj.rawlink(
+        lambda _r: (
+            lock_held_in_cb.append(check_dispatch_lock_held()),
+            events_order.append("request_failed"),
+        )
+    )
+    client._request_manager.record_pending(GetData("/x", None), async_obj, 1)
+
+    client.add_listener(
+        lambda st: (
+            events_order.append(f"listener:{st.value}"),
+            None,
+        )[1]
+    )
+
+    client.send_event(SessionExpiredEvent())
+
+    assert lock_held_in_cb == [False]
+    assert events_order == ["request_failed", "listener:LOST"]

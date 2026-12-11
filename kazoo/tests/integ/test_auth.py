@@ -94,7 +94,6 @@ def assert_auth_rejected(
     start_exceptions=(
         AuthFailedError,
         SessionClosedRequireSaslError,
-        KazooTimeoutError,
     ),
     op_exceptions=(AuthFailedError, ConnectionClosedError, ConnectionLoss),
     timeout=5,
