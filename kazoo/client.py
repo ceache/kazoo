@@ -95,6 +95,7 @@ from kazoo.protocol.states import (
     KeeperState,
     WatchedEvent,
     WatcherType,
+    ZnodeStat,
 )
 from kazoo.protocol.tls import SSLContextCache, TLSConfig
 
@@ -116,7 +117,6 @@ if TYPE_CHECKING:
     from typing import Annotated
 
     from kazoo.interfaces import Event, IAsyncResult, ICompletion, IHandler
-    from kazoo.protocol.states import ZnodeStat
 
     class _Gt:
         def __init__(self, gt: int) -> None:
@@ -124,6 +124,20 @@ if TYPE_CHECKING:
 
     PositiveInt = Annotated[int, _Gt(0)]
 
+
+__all__ = [
+    "AddWatchMode",
+    "EventType",
+    "KazooClient",
+    "KazooRetryParams",
+    "KazooState",
+    "KeeperState",
+    "SASLConfig",
+    "TransactionRequest",
+    "WatchedEvent",
+    "WatcherType",
+    "ZnodeStat",
+]
 
 ENVI_VERSION = re.compile(r"([\d\.]*).*", re.DOTALL)
 ENVI_VERSION_KEY = "zookeeper.version"
@@ -175,7 +189,7 @@ class KazooClient:
     Watch functions registered with this class will not get session
     events, unlike the default Zookeeper watches. They will also be
     called with a single argument, a
-    :class:`~kazoo.protocol.states.WatchedEvent` instance.
+    :class:`~kazoo.client.WatchedEvent` instance.
 
     """
 
@@ -271,9 +285,12 @@ class KazooClient:
         :param timeout: The longest to wait for a Zookeeper connection.
         :param client_id: A Zookeeper client id, used when
                           re-establishing a prior session connection.
-        :param handler: An instance of a class implementing the
-                        :class:`~kazoo.interfaces.IHandler` interface
-                        for callback handling.
+        :param handler:
+            An instance of one of the bundled handlers:
+            :class:`~kazoo.handlers.threading.SequentialThreadingHandler`
+            (the default),
+            :class:`~kazoo.handlers.gevent.SequentialGeventHandler`, or
+            :class:`~kazoo.handlers.eventlet.SequentialEventletHandler`.
         :param default_acl: A default ACL used on node creation.
         :param auth_data:
             A list of authentication credentials to use for the
@@ -281,8 +298,8 @@ class KazooClient:
             tuples as :meth:`add_auth` takes.
         :param sasl_options:
             SASL options for the connection, if SASL support is to be used.
-            May be a :class:`~kazoo.protocol.sasl.SASLConfig` instance or a
-            mapping of SASL options passed to the underlying
+            May be a :class:`~kazoo.client.SASLConfig` instance or a mapping
+            of SASL options passed to the underlying
             `pure-sasl <https://pypi.org/project/pure-sasl>`_ library.
 
             For example using the DIGEST-MD5 mechanism:
@@ -766,15 +783,14 @@ class KazooClient:
         """Add a function to be called for connection state changes.
 
         This function will be called with a
-        :class:`~kazoo.protocol.states.KazooState` instance indicating
+        :class:`~kazoo.client.KazooState` instance indicating
         the new connection state on state transitions.
 
         .. warning::
 
-            This function must not block. If its at all likely that it
-            might need data or a value that could result in blocking
-            than the :meth:`~kazoo.interfaces.IHandler.spawn` method
-            should be used so that the listener can return immediately.
+            This function must not block. If it might need data or a
+            value that could block, hand that work to your own thread or
+            greenlet so the listener can return immediately.
             Listeners execute synchronously on whichever thread/greenlet
             triggered the state transition (for example the connection
             loop or a thread calling :meth:`stop`), after Kazoo releases
@@ -1608,7 +1624,7 @@ class KazooClient:
         :param makepath: Whether the path should be created if it
                          doesn't exist.
         :param include_data:
-            Include the :class:`~kazoo.protocol.states.ZnodeStat` of
+            Include the :class:`~kazoo.client.ZnodeStat` of
             the node in addition to its real path. This option changes
             the return value to be a tuple of (path, stat).
         :param container:
@@ -1833,7 +1849,7 @@ class KazooClient:
                       to this path.
         :returns: ZnodeStat of the node if it exists, else None if the
                   node does not exist.
-        :rtype: :class:`~kazoo.protocol.states.ZnodeStat` or `None`.
+        :rtype: :class:`~kazoo.client.ZnodeStat` or `None`.
 
         :raises:
             :exc:`~kazoo.exceptions.ZookeeperError` if the server
@@ -1871,7 +1887,7 @@ class KazooClient:
         :param watch: Optional watch callback to set for future changes
                       to this path.
         :returns:
-            Tuple (value, :class:`~kazoo.protocol.states.ZnodeStat`) of
+            Tuple (value, :class:`~kazoo.client.ZnodeStat`) of
             node.
         :rtype: tuple
 
@@ -1939,7 +1955,7 @@ class KazooClient:
         :param watch: Optional watch callback to set for future changes
                       to this path.
         :param include_data:
-            Include the :class:`~kazoo.protocol.states.ZnodeStat` of
+            Include the :class:`~kazoo.client.ZnodeStat` of
             the node in addition to the children. This option changes
             the return value to be a tuple of (children, stat).
 
@@ -1991,9 +2007,9 @@ class KazooClient:
 
         :param path: Path of the node.
         :returns: The ACL array of the given node and its
-            :class:`~kazoo.protocol.states.ZnodeStat`.
+            :class:`~kazoo.client.ZnodeStat`.
         :rtype: tuple of (:class:`~kazoo.security.ACL` list,
-                :class:`~kazoo.protocol.states.ZnodeStat`)
+                :class:`~kazoo.client.ZnodeStat`)
         :raises:
             :exc:`~kazoo.exceptions.NoNodeError` if the node doesn't
             exist.
@@ -2087,7 +2103,7 @@ class KazooClient:
         :param path: Path of node.
         :param value: New data value.
         :param version: Version of node being updated, or -1.
-        :returns: Updated :class:`~kazoo.protocol.states.ZnodeStat` of
+        :returns: Updated :class:`~kazoo.client.ZnodeStat` of
                   the node.
 
         :raises:
@@ -2254,7 +2270,7 @@ class KazooClient:
                            configuration is no longer current)
         :type from_config: int
         :returns:
-            Tuple (value, :class:`~kazoo.protocol.states.ZnodeStat`) of
+            Tuple (value, :class:`~kazoo.client.ZnodeStat`) of
             node.
         :rtype: tuple
 
@@ -2352,27 +2368,27 @@ class KazooClient:
 
         To remove a persistent watch, use
         :meth:`KazooClient.remove_all_watches` with an argument of
-        :attr:`~kazoo.protocol.states.WatcherType.ANY`.
+        :attr:`~kazoo.client.WatcherType.ANY`.
 
         The `mode` argument determines whether or not the watch is
         recursive.  To set a persistent watch, use
-        :class:`~kazoo.protocol.states.AddWatchMode.PERSISTENT`.  To set a
+        :class:`~kazoo.client.AddWatchMode.PERSISTENT`.  To set a
         persistent recursive watch, use
-        :class:`~kazoo.protocol.states.AddWatchMode.PERSISTENT_RECURSIVE`.
+        :class:`~kazoo.client.AddWatchMode.PERSISTENT_RECURSIVE`.
 
         :param path: Path of node to watch.
         :param watch: Watch callback to set for future changes
         :param mode: The mode to use
-                      (:class:`~kazoo.protocol.states.AddWatchMode.PERSISTENT`
+                      (:class:`~kazoo.client.AddWatchMode.PERSISTENT`
                       or
-                      :class:`~kazoo.protocol.states.AddWatchMode.PERSISTENT_RECURSIVE`).
-        :type mode: :class:`~kazoo.protocol.states.AddWatchMode` | int
+                      :class:`~kazoo.client.AddWatchMode.PERSISTENT_RECURSIVE`).
+        :type mode: :class:`~kazoo.client.AddWatchMode` | int
 
         :raises:
             :exc:`TypeError` if arguments have invalid types.
 
             :exc:`ValueError` if mode is not a valid
-            :class:`~kazoo.protocol.states.AddWatchMode`.
+            :class:`~kazoo.client.AddWatchMode`.
 
             :exc:`~kazoo.exceptions.UnimplementedError` if the connected
             ZooKeeper server does not support persistent watches
@@ -2420,22 +2436,22 @@ class KazooClient:
         The `watcher_type` argument specifies which type to use.  It
         may be one of:
 
-        * :attr:`~kazoo.protocol.states.WatcherType.DATA`
-        * :attr:`~kazoo.protocol.states.WatcherType.CHILDREN`
-        * :attr:`~kazoo.protocol.states.WatcherType.ANY`
+        * :attr:`~kazoo.client.WatcherType.DATA`
+        * :attr:`~kazoo.client.WatcherType.CHILDREN`
+        * :attr:`~kazoo.client.WatcherType.ANY`
 
         To remove persistent watches, specify a watcher type of
-        :attr:`~kazoo.protocol.states.WatcherType.ANY`.
+        :attr:`~kazoo.client.WatcherType.ANY`.
 
         :param path: Path of watch to remove.
         :param watcher_type: The type of watch to remove.
-        :type watcher_type: :class:`~kazoo.protocol.states.WatcherType` | int
+        :type watcher_type: :class:`~kazoo.client.WatcherType` | int
 
         :raises:
             :exc:`TypeError` if arguments have invalid types.
 
             :exc:`ValueError` if watcher_type is not a valid
-            :class:`~kazoo.protocol.states.WatcherType`.
+            :class:`~kazoo.client.WatcherType`.
 
             :exc:`~kazoo.exceptions.NoWatcherError` if no watcher exists
             matching the criteria.
