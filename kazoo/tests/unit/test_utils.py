@@ -200,10 +200,7 @@ class TestCreateTCPConnection:
             wrapped.do_handshake.side_effect = exc_cls("handshake boom")
             ctx.wrap_socket.return_value = wrapped
 
-            with (
-                patch.object(utils, "_set_default_tcpsock_options"),
-                pytest.raises(exc_cls, match="handshake boom"),
-            ):
+            with pytest.raises(exc_cls, match="handshake boom"):
                 create_tcp_connection(
                     fake_module,
                     ("127.0.0.1", 2181),
