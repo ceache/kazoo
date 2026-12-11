@@ -10,6 +10,7 @@ import eventlet
 from eventlet import queue as green_queue
 from eventlet.green import selectors as green_selectors
 from eventlet.green import socket as green_socket
+from eventlet.green import ssl as green_ssl
 from eventlet.green import threading as green_threading
 
 from kazoo.handlers import utils
@@ -17,6 +18,8 @@ from kazoo.handlers._base import _SequentialHandlerBase
 from kazoo.handlers.utils import selector_select
 
 if TYPE_CHECKING:
+    import ssl
+
     from kazoo.interfaces import (
         Event,
         FdLike,
@@ -100,6 +103,7 @@ class SequentialEventletHandler(_SequentialHandlerBase):
     queue_empty = green_queue.Empty
     sleep_func = staticmethod(eventlet.sleep)
     timeout_exception = TimeoutError
+    ssl_context_cls = green_ssl.GreenSSLContext
 
     def __init__(self) -> None:
         """Create a :class:`SequentialEventletHandler` instance"""
@@ -151,9 +155,20 @@ class SequentialEventletHandler(_SequentialHandlerBase):
             green_threading.RLock(),  # type: ignore[attr-defined]
         )
 
-    # FIXME fix parameters
-    def create_connection(self, *args: Any, **kwargs: Any) -> Socket:
-        return utils.create_tcp_connection(green_socket, *args, **kwargs)
+    def create_connection(
+        self,
+        address: tuple[str, str | int],
+        timeout: float | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        server_hostname: str | None = None,
+    ) -> Socket:
+        return utils.create_tcp_connection(
+            green_socket,
+            address,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            server_hostname=server_hostname,
+        )
 
     # FIXME fix parameters
     def select(

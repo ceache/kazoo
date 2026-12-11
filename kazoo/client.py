@@ -73,6 +73,7 @@ from kazoo.protocol.states import (
     WatchedEvent,
     WatcherType,
 )
+from kazoo.protocol.tls import SSLContextCache, TLSConfig
 
 # convenience API
 from kazoo.recipe.barrier import Barrier, DoubleBarrier
@@ -88,6 +89,7 @@ from kazoo.retry import KazooRetry
 from kazoo.security import ACL, OPEN_ACL_UNSAFE
 
 if TYPE_CHECKING:
+    import ssl
     from types import TracebackType
     from typing import Annotated
 
@@ -375,6 +377,9 @@ class KazooClient:
         self.keyfile = keyfile
         self.keyfile_password = keyfile_password
         self.ca = ca
+        self._ssl_context_cache = SSLContextCache()
+        # Validate TLS configuration eagerly on construction.
+        _ = self.tls_config
         if concurrent_request_limit is not None and (
             isinstance(concurrent_request_limit, bool)
             or not isinstance(concurrent_request_limit, int)
@@ -659,6 +664,31 @@ class KazooClient:
 
         """
         return self._state
+
+    @property
+    def tls_config(self) -> TLSConfig:
+        """Typed TLS configuration derived dynamically from client fields."""
+        return TLSConfig(
+            use_ssl=self.use_ssl,
+            ca=self.ca,
+            certfile=self.certfile,
+            keyfile=self.keyfile,
+            keyfile_password=self.keyfile_password,
+            verify_certs=self.verify_certs,
+            check_hostname=self.check_hostname,
+        )
+
+    def _get_ssl_context(self) -> ssl.SSLContext | None:
+        """Return a cached :class:`ssl.SSLContext` for current TLS settings.
+
+        Automatically rebuilds the context if any TLS attribute changes or if
+        the ``ca``, ``certfile``, or ``keyfile`` on disk is modified/rotated.
+        """
+        if not self.use_ssl:
+            return None
+        return self._ssl_context_cache.get(
+            self.tls_config, ssl_context_cls=self.handler.ssl_context_cls
+        )
 
     @property
     def client_id(self) -> tuple[int | None, bytes] | None:
@@ -1053,19 +1083,20 @@ class KazooClient:
             raise ConnectionLoss("No connection to server") from exc
 
         peer_host = peer[0]
+        ssl_context: ssl.SSLContext | None = None
+        if self.use_ssl:
+            ssl_context = self._get_ssl_context()
+            if ssl_context is None:
+                raise ConfigurationError(
+                    "TLS is enabled but no SSLContext was created"
+                )
         timeout = self._session_timeout / 1000.0
         deadline = time.monotonic() + timeout
         sock = self.handler.create_connection(
             peer,
-            hostname=peer_host,
             timeout=timeout,
-            use_ssl=self.use_ssl,
-            ca=self.ca,
-            certfile=self.certfile,
-            keyfile=self.keyfile,
-            keyfile_password=self.keyfile_password,
-            verify_certs=self.verify_certs,
-            check_hostname=self.check_hostname,
+            ssl_context=ssl_context,
+            server_hostname=peer_host,
         )
         try:
             remaining = deadline - time.monotonic()

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import queue
 import socket
+import ssl
 import threading
 import time
 from collections.abc import Iterable
@@ -106,6 +107,7 @@ class SequentialThreadingHandler(_SequentialHandlerBase, IHandler):
     sleep_func = staticmethod(time.sleep)  # type: ignore[assignment]
     queue_impl = queue.Queue
     queue_empty = queue.Empty
+    ssl_context_cls = ssl.SSLContext
 
     def __init__(self) -> None:
         """Create a :class:`SequentialThreadingHandler` instance"""
@@ -125,8 +127,20 @@ class SequentialThreadingHandler(_SequentialHandlerBase, IHandler):
     def socket(self) -> Socket:
         return utils.create_tcp_socket(socket)
 
-    def create_connection(self, *args: Any, **kwargs: Any) -> Socket:
-        return utils.create_tcp_connection(socket, *args, **kwargs)
+    def create_connection(
+        self,
+        address: tuple[str, str | int],
+        timeout: float | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        server_hostname: str | None = None,
+    ) -> Socket:
+        return utils.create_tcp_connection(
+            socket,
+            address,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            server_hostname=server_hostname,
+        )
 
     def create_socket_pair(self) -> tuple[Socket, Socket]:
         return utils.create_socket_pair(socket)
