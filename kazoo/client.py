@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 import re
 import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Sequence
 from functools import partial
-from os.path import split
+from posixpath import split
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast, overload
 
 from typing_extensions import ParamSpec, Unpack, deprecated
@@ -315,6 +316,14 @@ class KazooClient:
             The sasl_options option.
 
         """
+        extra_kwargs: dict[str, Any] = dict(kwargs)
+        unknown_kwargs = extra_kwargs.keys() - _RETRY_COMPAT_DEFAULTS.keys()
+        if unknown_kwargs:
+            raise TypeError(
+                "__init__() got unexpected keyword arguments: %s"
+                % (sorted(unknown_kwargs),)
+            )
+
         self.logger = logger or log
 
         # Record the handler strategy used
@@ -330,6 +339,8 @@ class KazooClient:
             )
 
         self.auth_data = set(auth_data if auth_data else [])
+        if default_acl is not None:
+            _validate_acl_sequence(default_acl, name="default_acl")
         self.default_acl = default_acl
         self.randomize_hosts = randomize_hosts
         # FIXME Note: hosts and chroot are set by set_hosts, which also checks
@@ -370,6 +381,16 @@ class KazooClient:
         else:
             self._reset_session()
 
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+            or int(timeout * 1000) <= 0
+        ):
+            raise ConfigurationError(
+                "timeout must be a finite positive number of at least 0.001s"
+            )
         # ZK uses milliseconds
         self._session_timeout = int(timeout * 1000)
 
@@ -424,7 +445,7 @@ class KazooClient:
             )
             for key in old_retry_keys:
                 try:
-                    old_retry_keys[key] = kwargs.pop(key)
+                    old_retry_keys[key] = extra_kwargs.pop(key)
                     warnings.warn(
                         "Passing retry configuration param %s to the "
                         "client directly is deprecated, please pass a "
@@ -531,10 +552,10 @@ class KazooClient:
         self.ShallowParty = partial(ShallowParty, self)
 
         # If we got any unhandled keywords, complain like Python would
-        if kwargs:
+        if extra_kwargs:
             raise TypeError(
                 "__init__() got unexpected keyword arguments: %s"
-                % (kwargs.keys(),)
+                % (sorted(extra_kwargs.keys()),)
             )
 
     def _reset(self) -> None:
@@ -658,12 +679,7 @@ class KazooClient:
             should be used so that the listener can return immediately.
 
         """
-        # This check should be unnecessary but protects against people who are
-        # not using type checkers and accidentally passing in something that
-        # isn't callable. It should be removed.
-        if not (
-            listener and callable(listener)  # type: ignore[truthy-function]
-        ):
+        if not callable(listener):
             raise ConfigurationError("listener must be callable")
         self.state_listeners.add(listener)
 
@@ -823,6 +839,12 @@ class KazooClient:
             )
         return None
 
+    def _call_async(self, request: object) -> IAsyncResult:
+        """Create an async result, enqueue ``request``, and return it."""
+        async_result = self.handler.async_result()
+        self._call(request, async_result)
+        return async_result
+
     def start(self, timeout: float = 15.0) -> None:
         """Initiate connection to ZK.
 
@@ -849,7 +871,8 @@ class KazooClient:
         if self.chroot and not self.exists("/"):
             warnings.warn(
                 "No chroot path exists, the chroot path "
-                "should be created before normal use."
+                "should be created before normal use.",
+                stacklevel=2,
             )
 
     def start_async(self) -> IAsyncResult:
@@ -993,42 +1016,24 @@ class KazooClient:
                     if k:
                         data_parsed[k] = v
             version = data_parsed.get(ENVI_VERSION_KEY, "")
-            # FIXME If you get an unexpected answer, you'll crash - not
-            # changing the code, so just ignoring the type error
-            version_digits = ENVI_VERSION.match(version).group(  # type: ignore[union-attr]
-                1
-            )
+            match = ENVI_VERSION.match(version)
+            if match is None:
+                return None
+            version_digits = match.group(1)
             try:
                 return tuple(int(d) for d in version_digits.split("."))
             except ValueError:
                 return None
 
-        def _is_valid(version: tuple[int, ...] | None) -> bool:
-            # All zookeeper versions should have at least major.minor
-            # version numbers; if we get one that doesn't it is likely not
-            # correct and was truncated...
-            if version and len(version) > 1:
-                return True
-            return False
-
-        # FIXME A better way of doing this would be to put the initial
-        # _try_fetch in the loop and inline _is_valid but I want to minimise
-        # code changes
-
-        # Try 1 + retries amount of times to get a version that we know
-        # will likely be acceptable...
-        version = _try_fetch()
-        if _is_valid(version):
-            # mypy doesn't recognise that _is_valid guarantees this
-            return version  # type: ignore[return-value]
-        for _i in range(0, retries):
+        # Try 1 + retries times to get a version with at least major.minor.
+        attempts = 1 + max(0, retries)
+        for _ in range(attempts):
             version = _try_fetch()
-            if _is_valid(version):
-                # mypy doesn't recognise that _is_valid guarantees this
-                return version  # type: ignore[return-value]
+            if version is not None and len(version) > 1:
+                return version
         raise KazooException(
             "Unable to fetch useable server"
-            " version after trying %s times" % (1 + max(0, retries))
+            " version after trying %s times" % attempts
         )
 
     def add_auth(self, scheme: str, credential: str) -> bool:
@@ -1055,17 +1060,13 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(scheme, str):
-            raise TypeError("Invalid type for 'scheme' (string expected)")
-        if not isinstance(credential, str):
-            raise TypeError("Invalid type for 'credential' (string expected)")
+        _require_str(scheme, "scheme")
+        _require_str(credential, "credential")
 
         # we need this auth data to re-authenticate on reconnect
         self.auth_data.add((scheme, credential))
 
-        async_result = self.handler.async_result()
-        self._call(Auth(0, scheme, credential), async_result)
-        return async_result
+        return self._call_async(Auth(0, scheme, credential))
 
     def unchroot(self, path: str) -> str:
         """Strip the chroot if applicable from the path."""
@@ -1084,6 +1085,8 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
+        _require_str(path, "path")
+
         async_result = self.handler.async_result()
 
         @wrap(async_result)
@@ -1225,7 +1228,6 @@ class KazooClient:
         .. versionadded:: 2.7
             The `include_data` option.
         """
-        acl = acl or self.default_acl
         return cast(
             "str | tuple[str, ZnodeStat]",
             self.create_async(
@@ -1259,35 +1261,19 @@ class KazooClient:
         .. versionadded:: 2.7
             The `include_data` option.
         """
-        if acl is None and self.default_acl:
-            acl = self.default_acl
-
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if acl and (
-            isinstance(acl, ACL) or not isinstance(acl, (tuple, list))
-        ):
-            raise TypeError(
-                "Invalid type for 'acl' (acl must be a tuple/list of ACL's"
-            )
-        if value is not None and not isinstance(value, bytes):
-            raise TypeError("Invalid type for 'value' (must be a byte string)")
-        if not isinstance(ephemeral, bool):
-            raise TypeError("Invalid type for 'ephemeral' (bool expected)")
-        if not isinstance(sequence, bool):
-            raise TypeError("Invalid type for 'sequence' (bool expected)")
-        if not isinstance(makepath, bool):
-            raise TypeError("Invalid type for 'makepath' (bool expected)")
-        if not isinstance(include_data, bool):
-            raise TypeError("Invalid type for 'include_data' (bool expected)")
+        _require_str(path, "path")
+        resolved_acl = _resolve_acl(acl, self.default_acl)
+        _require_bytes_or_none(value, "value")
+        _require_bool(ephemeral, "ephemeral")
+        _require_bool(sequence, "sequence")
+        _require_bool(makepath, "makepath")
+        _require_bool(include_data, "include_data")
 
         flags = 0
         if ephemeral:
             flags |= 1
         if sequence:
             flags |= 2
-        if acl is None:
-            acl = OPEN_ACL_UNSAFE
 
         async_result = self.handler.async_result()
 
@@ -1296,7 +1282,7 @@ class KazooClient:
             result = self._create_async_inner(
                 path,
                 value,
-                acl,
+                resolved_acl,
                 flags,
                 trailing=sequence,
                 include_data=include_data,
@@ -1324,8 +1310,10 @@ class KazooClient:
                 if sequence and path.endswith("/"):
                     parent = path.rstrip("/")
                 else:
-                    parent, _ = split(path)
-                self.ensure_path_async(parent, acl).rawlink(retry_completion)
+                    parent, _ = split(path.rstrip("/"))
+                self.ensure_path_async(parent, resolved_acl).rawlink(
+                    retry_completion
+                )
                 return None
 
         do_create()
@@ -1364,14 +1352,20 @@ class KazooClient:
             raise async_result.exception  # type: ignore[misc]
         return async_result
 
-    def ensure_path(self, path: str, acl: Sequence[ACL] | None = None) -> bool:
+    def ensure_path(
+        self, path: str, acl: Sequence[ACL] | None = None
+    ) -> str | Literal[True]:
         """Recursively create a path if it doesn't exist.
 
         :param path: Path of node.
         :param acl: Permissions for node.
+        :returns: The created path as a ``str`` if the node was created, or
+                  ``True`` if the node already existed.
 
         """
-        return cast("bool", self.ensure_path_async(path, acl).get())
+        return cast(
+            "str | Literal[True]", self.ensure_path_async(path, acl).get()
+        )
 
     def ensure_path_async(
         self, path: str, acl: Sequence[ACL] | None = None
@@ -1379,42 +1373,50 @@ class KazooClient:
         """Recursively create a path asynchronously if it doesn't
         exist. Takes the same arguments as :meth:`ensure_path`.
 
+        The returned :class:`~kazoo.interfaces.IAsyncResult` resolves to the
+        created path as a ``str`` if the node was created, or ``True`` if the
+        node already existed.
+
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         .. versionadded:: 1.1
 
         """
-        acl = acl or self.default_acl
+        _require_str(path, "path")
+        path = normpath(path)
+        resolved_acl = _resolve_acl(acl, self.default_acl)
         async_result = self.handler.async_result()
 
         @wrap(async_result)
-        def create_completion(result: IAsyncResult) -> bool:
+        def create_completion(result: IAsyncResult) -> str | Literal[True]:
             try:
-                return cast("bool", result.get())
+                return cast("str", result.get())
             except NodeExistsError:
                 return True
 
         @capture_exceptions(async_result)
-        def prepare_completion(next_path: str, result: IAsyncResult) -> None:
+        def prepare_completion(result: IAsyncResult) -> None:
             result.get()
-            self.create_async(next_path, acl=acl).rawlink(create_completion)
+            self.create_async(path, acl=resolved_acl).rawlink(
+                create_completion
+            )
 
         @wrap(async_result)
-        def exists_completion(
-            path: str, result: IAsyncResult
-        ) -> Literal[True] | None:
+        def exists_completion(result: IAsyncResult) -> Literal[True] | None:
             if result.get():
                 return True
             parent, node = split(path)
             if node:
-                self.ensure_path_async(parent, acl=acl).rawlink(
-                    partial(prepare_completion, path)
+                self.ensure_path_async(parent, acl=resolved_acl).rawlink(
+                    prepare_completion
                 )
             else:
-                self.create_async(path, acl=acl).rawlink(create_completion)
+                self.create_async(path, acl=resolved_acl).rawlink(
+                    create_completion
+                )
             return None
 
-        self.exists_async(path).rawlink(partial(exists_completion, path))
+        self.exists_async(path).rawlink(exists_completion)
 
         return async_result
 
@@ -1453,16 +1455,10 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if watch and not callable(watch):
-            raise TypeError("Invalid type for 'watch' (must be a callable)")
+        _require_str(path, "path")
+        _require_watch(watch)
 
-        async_result = self.handler.async_result()
-        self._call(
-            Exists(_prefix_root(self.chroot, path), watch), async_result
-        )
-        return async_result
+        return self._call_async(Exists(_prefix_root(self.chroot, path), watch))
 
     def get(
         self, path: str, watch: WatchFunc | None = None
@@ -1502,16 +1498,12 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if watch and not callable(watch):
-            raise TypeError("Invalid type for 'watch' (must be a callable)")
+        _require_str(path, "path")
+        _require_watch(watch)
 
-        async_result = self.handler.async_result()
-        self._call(
-            GetData(_prefix_root(self.chroot, path), watch), async_result
+        return self._call_async(
+            GetData(_prefix_root(self.chroot, path), watch)
         )
-        return async_result
 
     @overload
     def get_children(
@@ -1587,22 +1579,14 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if watch and not callable(watch):
-            raise TypeError("Invalid type for 'watch' (must be a callable)")
-        if not isinstance(include_data, bool):
-            raise TypeError("Invalid type for 'include_data' (bool expected)")
+        _require_str(path, "path")
+        _require_watch(watch)
+        _require_bool(include_data, "include_data")
 
-        async_result = self.handler.async_result()
-        # FIXME? Do this as req = getc2 if include_data else getc
-        req: GetChildren | GetChildren2
-        if include_data:
-            req = GetChildren2(_prefix_root(self.chroot, path), watch)
-        else:
-            req = GetChildren(_prefix_root(self.chroot, path), watch)
-        self._call(req, async_result)
-        return async_result
+        req_cls = GetChildren2 if include_data else GetChildren
+        return self._call_async(
+            req_cls(_prefix_root(self.chroot, path), watch)
+        )
 
     def get_acls(self, path: str) -> tuple[list[ACL], ZnodeStat]:
         """Return the ACL and stat of the node of the given path.
@@ -1633,12 +1617,9 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
+        _require_str(path, "path")
 
-        async_result = self.handler.async_result()
-        self._call(GetACL(_prefix_root(self.chroot, path)), async_result)
-        return async_result
+        return self._call_async(GetACL(_prefix_root(self.chroot, path)))
 
     def set_acls(
         self, path: str, acls: Sequence[ACL], version: int = -1
@@ -1682,21 +1663,13 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if isinstance(acls, ACL) or not isinstance(acls, (tuple, list)):
-            raise TypeError(
-                "Invalid type for 'acl' (acl must be a tuple/list of ACL's)"
-            )
-        if not isinstance(version, int):
-            raise TypeError("Invalid type for 'version' (int expected)")
+        _require_str(path, "path")
+        _validate_acl_sequence(acls)
+        _require_int(version, "version")
 
-        async_result = self.handler.async_result()
-        self._call(
-            SetACL(_prefix_root(self.chroot, path), acls, version),
-            async_result,
+        return self._call_async(
+            SetACL(_prefix_root(self.chroot, path), acls, version)
         )
-        return async_result
 
     def set(
         self, path: str, value: bytes | None, version: int = -1
@@ -1744,19 +1717,13 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if value is not None and not isinstance(value, bytes):
-            raise TypeError("Invalid type for 'value' (must be a byte string)")
-        if not isinstance(version, int):
-            raise TypeError("Invalid type for 'version' (int expected)")
+        _require_str(path, "path")
+        _require_bytes_or_none(value, "value")
+        _require_int(version, "version")
 
-        async_result = self.handler.async_result()
-        self._call(
-            SetData(_prefix_root(self.chroot, path), value, version),
-            async_result,
+        return self._call_async(
+            SetData(_prefix_root(self.chroot, path), value, version)
         )
-        return async_result
 
     def transaction(self) -> TransactionRequest:
         """Create and return a :class:`TransactionRequest` object
@@ -1811,9 +1778,13 @@ class KazooClient:
             returns a non-zero error code.
 
         """
-        if not isinstance(recursive, bool):
-            raise TypeError("Invalid type for 'recursive' (bool expected)")
+        _require_bool(recursive, "recursive")
         if recursive:
+            _require_int(version, "version")
+            if version != -1:
+                raise ValueError(
+                    "Cannot specify 'version' when 'recursive' is True"
+                )
             return self._delete_recursive(path)
         else:
             return self.delete_async(path, version).get()
@@ -1825,34 +1796,42 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if not isinstance(version, int):
-            raise TypeError("Invalid type for 'version' (int expected)")
-        async_result = self.handler.async_result()
-        self._call(
-            Delete(_prefix_root(self.chroot, path), version), async_result
+        _require_str(path, "path")
+        _require_int(version, "version")
+        return self._call_async(
+            Delete(_prefix_root(self.chroot, path), version)
         )
-        return async_result
 
     def _delete_recursive(self, path: str) -> Literal[True] | None:
+        _require_str(path, "path")
+        root = normpath(path)
         try:
-            children = self.get_children(path)
+            children = self.get_children(root)
         except NoNodeError:
             return True
 
-        if children:
-            for child in children:
-                if path == "/":
-                    child_path = path + child
-                else:
-                    child_path = path + "/" + child
+        # Explicit stack of (node_path, expanded) for iterative post-order.
+        stack: list[tuple[str, bool]] = [(root, True)]
+        prefix = "/" if root == "/" else root + "/"
+        for child in reversed(children):
+            stack.append((prefix + child, False))
 
-                self._delete_recursive(child_path)
-        try:
-            self.delete(path)
-        except NoNodeError:  # pragma: nocover
-            pass
+        while stack:
+            cur, expanded = stack.pop()
+            if expanded:
+                try:
+                    self.delete(cur)
+                except NoNodeError:  # pragma: nocover
+                    pass
+                continue
+            try:
+                sub_children = self.get_children(cur)
+            except NoNodeError:
+                continue
+            stack.append((cur, True))
+            sub_prefix = "/" if cur == "/" else cur + "/"
+            for child in reversed(sub_children):
+                stack.append((sub_prefix + child, False))
         return None
 
     def reconfig(
@@ -1939,7 +1918,7 @@ class KazooClient:
         joining: str | None,
         leaving: str | None,
         new_members: str | None,
-        from_config: int,
+        from_config: int = -1,
     ) -> IAsyncResult:
         """Asynchronously reconfig a cluster. Takes the same arguments as
         :meth:`reconfig`.
@@ -1947,20 +1926,17 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if joining and not isinstance(joining, str):
-            raise TypeError("Invalid type for 'joining' (string expected)")
-        if leaving and not isinstance(leaving, str):
-            raise TypeError("Invalid type for 'leaving' (string expected)")
-        if new_members and not isinstance(new_members, str):
-            raise TypeError("Invalid type for 'new_members' (string expected)")
-        if not isinstance(from_config, int):
-            raise TypeError("Invalid type for 'from_config' (int expected)")
+        if joining is not None:
+            _require_str(joining, "joining")
+        if leaving is not None:
+            _require_str(leaving, "leaving")
+        if new_members is not None:
+            _require_str(new_members, "new_members")
+        _require_int(from_config, "from_config")
 
-        async_result = self.handler.async_result()
-        reconfig = Reconfig(joining, leaving, new_members, from_config)
-        self._call(reconfig, async_result)
-
-        return async_result
+        return self._call_async(
+            Reconfig(joining, leaving, new_members, from_config)
+        )
 
 
 class TransactionRequest:
@@ -2005,33 +1981,25 @@ class TransactionRequest:
         :returns: None
 
         """
-        if acl is None and self.client.default_acl:
-            acl = self.client.default_acl
-
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if acl and not isinstance(acl, (tuple, list)):
-            raise TypeError(
-                "Invalid type for 'acl' (acl must be a tuple/list of ACL's"
-            )
-        if not isinstance(value, bytes):
-            raise TypeError("Invalid type for 'value' (must be a byte string)")
-        if not isinstance(ephemeral, bool):
-            raise TypeError("Invalid type for 'ephemeral' (bool expected)")
-        if not isinstance(sequence, bool):
-            raise TypeError("Invalid type for 'sequence' (bool expected)")
+        _require_str(path, "path")
+        resolved_acl = _resolve_acl(acl, self.client.default_acl)
+        _require_bytes_or_none(value, "value")
+        _require_bool(ephemeral, "ephemeral")
+        _require_bool(sequence, "sequence")
 
         flags = 0
         if ephemeral:
             flags |= 1
         if sequence:
             flags |= 2
-        if acl is None:
-            acl = OPEN_ACL_UNSAFE
 
         self._add(
-            Create(_prefix_root(self.client.chroot, path), value, acl, flags),
-            None,
+            Create(
+                _prefix_root(self.client.chroot, path, trailing=sequence),
+                value,
+                resolved_acl,
+                flags,
+            )
         )
 
     def delete(self, path: str, version: int = -1) -> None:
@@ -2040,23 +2008,20 @@ class TransactionRequest:
         `recursive`.
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if not isinstance(version, int):
-            raise TypeError("Invalid type for 'version' (int expected)")
+        _require_str(path, "path")
+        _require_int(version, "version")
         self._add(Delete(_prefix_root(self.client.chroot, path), version))
 
-    def set_data(self, path: str, value: bytes, version: int = -1) -> None:
+    def set_data(
+        self, path: str, value: bytes | None, version: int = -1
+    ) -> None:
         """Add a set ZNode value to the transaction. Takes the same
         arguments as :meth:`KazooClient.set`.
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if not isinstance(value, bytes):
-            raise TypeError("Invalid type for 'value' (must be a byte string)")
-        if not isinstance(version, int):
-            raise TypeError("Invalid type for 'version' (int expected)")
+        _require_str(path, "path")
+        _require_bytes_or_none(value, "value")
+        _require_int(version, "version")
         self._add(
             SetData(_prefix_root(self.client.chroot, path), value, version)
         )
@@ -2068,10 +2033,8 @@ class TransactionRequest:
         does not match the specified version.
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if not isinstance(version, int):
-            raise TypeError("Invalid type for 'version' (int expected)")
+        _require_str(path, "path")
+        _require_int(version, "version")
         self._add(
             CheckVersion(_prefix_root(self.client.chroot, path), version)
         )
@@ -2084,9 +2047,7 @@ class TransactionRequest:
         """
         self._check_tx_state()
         self.committed = True
-        async_object = self.client.handler.async_result()
-        self.client._call(Transaction(self.operations), async_object)
-        return async_object
+        return self.client._call_async(Transaction(self.operations))
 
     def commit(self) -> list[Any]:
         """Commit the transaction.
@@ -2115,11 +2076,62 @@ class TransactionRequest:
         if self.committed:
             raise ValueError("Transaction already committed")
 
-    def _add(
-        self,
-        request: Any,
-        post_processor: Callable[[Any], Any] | None = None,
-    ) -> None:
+    def _add(self, request: Any) -> None:
         self._check_tx_state()
         self.client.logger.log(BLATHER, "Added %r to %r", request, self)
         self.operations.append(request)
+
+
+def _require_str(value: object, name: str) -> None:
+    if not isinstance(value, str):
+        raise TypeError(f"Invalid type for {name!r} (string expected)")
+
+
+def _require_int(value: object, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"Invalid type for {name!r} (int expected)")
+
+
+def _require_bool(value: object, name: str) -> None:
+    if not isinstance(value, bool):
+        raise TypeError(f"Invalid type for {name!r} (bool expected)")
+
+
+def _require_bytes_or_none(value: object, name: str) -> None:
+    if value is not None and not isinstance(value, bytes):
+        raise TypeError(f"Invalid type for {name!r} (must be a byte string)")
+
+
+def _require_watch(watch: object, *, required: bool = False) -> None:
+    if (required or watch is not None) and not callable(watch):
+        raise TypeError("Invalid type for 'watch' (must be a callable)")
+
+
+def _validate_acl_sequence(acl: object, *, name: str = "acl") -> Sequence[ACL]:
+    if (
+        isinstance(acl, ACL)
+        or not isinstance(acl, (tuple, list))
+        or not all(isinstance(entry, ACL) for entry in acl)
+    ):
+        raise TypeError(
+            f"Invalid type for {name!r} (acl must be a tuple/list of ACL's)"
+        )
+    return acl
+
+
+def _resolve_acl(
+    acl: Sequence[ACL] | None,
+    default_acl: Sequence[ACL] | None = None,
+) -> Sequence[ACL]:
+    """Validate ``acl`` and resolve ``None`` or empty sequences to default."""
+    if acl is not None:
+        validated = _validate_acl_sequence(acl)
+        if validated:
+            return validated
+    if default_acl is not None:
+        validated_default = _validate_acl_sequence(
+            default_acl, name="default_acl"
+        )
+        if validated_default:
+            return validated_default
+    return OPEN_ACL_UNSAFE
