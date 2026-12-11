@@ -71,3 +71,19 @@ def _prefix_root(root: str, path: str, trailing: bool = False) -> str:
 
 def _norm_root(root: str) -> str:
     return normpath(join("/", root))
+
+
+def unchroot(chroot: str, path: str) -> str:
+    """Strip ``chroot`` prefix from ``path`` if applicable."""
+    chroot = chroot.rstrip("/")
+    if not chroot:
+        return path
+    if path == chroot:
+        return "/"
+    if (
+        len(path) > len(chroot)
+        and path.startswith(chroot)
+        and path[len(chroot)] == "/"
+    ):
+        return path[len(chroot) :]
+    return path

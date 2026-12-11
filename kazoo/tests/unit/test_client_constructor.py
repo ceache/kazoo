@@ -335,3 +335,11 @@ def test_constructor_timeout_validation() -> None:
 
     min_timeout_client = KazooClient(timeout=0.001)
     assert min_timeout_client._session_timeout == 1
+
+
+def test_watch_and_listener_aliases_live_in_interfaces() -> None:
+    import kazoo.client as client_mod
+    import kazoo.interfaces as interfaces_mod
+
+    assert interfaces_mod.WatchFunc is client_mod.WatchFunc
+    assert interfaces_mod.ListenerFunc is client_mod.ListenerFunc
