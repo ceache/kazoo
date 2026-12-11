@@ -3,6 +3,7 @@ from __future__ import annotations
 import collections
 import random
 import struct
+import threading
 
 import pytest
 
@@ -2521,7 +2522,15 @@ class TestDataclassPacketsAndFrameDecoder:
 
     def test_frame_decoder_normal_error_reply_with_trailing_body(self) -> None:
         """Normal err != 0 replies with trailing bytes keep the ZK error."""
+        import logging
         from unittest.mock import Mock
+
+        from kazoo.protocol.session import (
+            PacketRouter,
+            RequestManager,
+            WatcherManager,
+        )
+        from kazoo.protocol.statemachine import Connected
 
         async_create = Mock()
         async_next = Mock()
@@ -2567,6 +2576,26 @@ class TestDataclassPacketsAndFrameDecoder:
             xid=2, zxid=11, err=0
         )
         assert pkt_next.response is True
+
+        # Route both packets through PacketRouter to confirm the first fails
+        # with NodeExistsError and the second resolves cleanly.
+        router = PacketRouter(
+            requests=RequestManager(lock=threading.Lock()),
+            watchers=WatcherManager(),
+            logger=logging.getLogger(__name__),
+            get_state=lambda: Connected(host="127.0.0.1", port=2181),
+            set_last_zxid=lambda _: None,
+            unchroot=lambda p: p,
+            emit_event=lambda _: None,
+            dispatch_watch=lambda _: None,
+        )
+        router.read_response(pkt_err)
+        async_create.set_exception.assert_called_once()
+        assert isinstance(
+            async_create.set_exception.call_args[0][0], NodeExistsError
+        )
+        router.read_response(pkt_next)
+        async_next.set.assert_called_once_with(True)
 
     def test_frame_decoder_feed_releases_pre_cast_memoryview(self) -> None:
         """_feed releases both raw and cast views for non-'B' buffers."""

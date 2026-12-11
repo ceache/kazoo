@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import types
 from dataclasses import FrozenInstanceError
 from typing import Any, get_args
@@ -12,16 +13,32 @@ from kazoo.exceptions import (
     AuthFailedError,
     ConfigurationError,
     ConnectionClosedError,
+    ConnectionDropped,
     InvalidStateTransitionError,
     SASLException,
     SessionExpiredError,
 )
 from kazoo.loggingsupport import BLATHER
 from kazoo.protocol import sasl as sasl_mod
+from kazoo.protocol.framing import FrameDecoder
 from kazoo.protocol.sasl import SASLConfig, SASLExchange
 from kazoo.protocol.serialization import (
+    SASL,
+    AddWatch,
+    AuthResponse,
     Connect,
+    GetChildren,
+    GetData,
+    PingResponse,
+    RemoveWatches,
+    ReplyHeader,
+    ResponsePacket,
+    SASLResponse,
+    int_int_long_struct,
+    int_struct,
+    reply_header_struct,
 )
+from kazoo.protocol.session import RequestManager, WatcherManager
 from kazoo.protocol.statemachine import (
     Authenticating,
     AuthFailed,
@@ -70,8 +87,10 @@ from kazoo.protocol.statemachine import (
     transition,
 )
 from kazoo.protocol.states import (
+    AddWatchMode,
     KazooState,
     KeeperState,
+    WatcherType,
 )
 
 
@@ -1235,6 +1254,109 @@ class TestSASLConfigAndExchange:
         assert sasl_info.value is direct_sasl
 
 
+class TestFrameDecoderAndRequestManager:
+    def test_frame_decoder_incremental_and_pipelined_frames(self) -> None:
+        from collections import deque
+
+        from kazoo.protocol.serialization import Delete
+
+        pending: deque[tuple[object, object, int]] = deque(
+            [
+                (Delete("/1", -1), None, 1),
+                (Delete("/1b", -1), None, 1),
+                (Delete("/2", -1), None, 2),
+            ]
+        )
+        decoder = FrameDecoder(pop_pending=pending.popleft)
+        assert decoder.frame_ready is False
+
+        # Build two ReplyHeader frames
+        f1 = reply_header_struct.pack(1, 100, 0)
+        f2 = reply_header_struct.pack(2, 101, 0)
+        wire = int_struct.pack(len(f1)) + f1 + int_struct.pack(len(f2)) + f2
+
+        # Feed 1 byte at a time for the first frame
+        first_frame_wire = wire[: 4 + len(f1)]
+        for b in first_frame_wire[:-1]:
+            decoder._feed(bytes([b]))
+            assert decoder.pop_packet() is None
+        decoder._feed(first_frame_wire[-1:])
+        p1 = decoder.pop_packet()
+        assert isinstance(p1, ResponsePacket)
+        assert p1.header == ReplyHeader(xid=1, zxid=100, err=0)
+        assert decoder.pop_packet() is None
+
+        # Feed both frames concatenated at once
+        decoder._feed(wire)
+        p_both_1 = decoder.pop_packet()
+        p_both_2 = decoder.pop_packet()
+        assert isinstance(p_both_1, ResponsePacket)
+        assert isinstance(p_both_2, ResponsePacket)
+        assert p_both_1.header == ReplyHeader(xid=1, zxid=100, err=0)
+        assert p_both_2.header == ReplyHeader(xid=2, zxid=101, err=0)
+        assert decoder.pop_packet() is None
+
+    def test_frame_decoder_connect_and_typed_packets(self) -> None:
+        from collections import deque
+
+        pending: deque[tuple[object, object, int]] = deque(
+            [(SASL(b"tok"), None, 3)]
+        )
+        decoder = FrameDecoder(pop_pending=pending.popleft)
+        body = bytearray()
+        body.extend(int_int_long_struct.pack(0, 30000, 12345))
+        body.extend(int_struct.pack(16) + b"password12345678")
+        body.extend([0])
+        wire = int_struct.pack(len(body)) + bytes(body)
+
+        decoder._feed(wire[:3])
+        assert decoder.pop_packet() is None
+        decoder._feed(wire[3:])
+        conn_res = decoder.pop_packet()
+        assert isinstance(conn_res, Connect)
+        assert conn_res.session_id == 12345
+
+        # Ping (-2), Auth (-4), SASL (xid=3)
+        f_ping = reply_header_struct.pack(-2, 200, 0)
+        f_auth = reply_header_struct.pack(-4, 201, 0)
+        f_sasl = reply_header_struct.pack(3, 202, 0) + int_struct.pack(3)
+        f_sasl += b"tok"
+        for f in (f_ping, f_auth, f_sasl):
+            decoder._feed(int_struct.pack(len(f)) + f)
+
+        assert decoder.pop_packet() == PingResponse(zxid=200, err=0)
+        assert decoder.pop_packet() == AuthResponse(zxid=201, err=0)
+        assert decoder.pop_packet() == SASLResponse(
+            xid=3, zxid=202, err=0, challenge=b"tok"
+        )
+
+        decoder.reset()
+        decoder._feed(int_struct.pack(-5))
+        with pytest.raises(ConnectionDropped, match="Invalid frame length"):
+            decoder.pop_packet()
+
+    def test_request_manager_lifecycle(self) -> None:
+        mgr = RequestManager(lock=threading.Lock())
+        mgr.reset_xid(0)
+        assert mgr.peek_next_xid() == 1
+        assert mgr.next_xid() == 1
+        assert mgr.peek_next_xid() == 2
+        assert mgr.next_xid() == 2
+
+        assert mgr.pop_queued() is None
+
+        r1, a1 = MagicMock(), MagicMock()
+        mgr.enqueue(r1, a1)
+        assert mgr.has_send_capacity(1) is True
+
+        popped = mgr.pop_queued()
+        assert popped == (r1, a1)
+        mgr.record_pending(r1, a1, xid=10)
+        assert mgr.has_send_capacity(1) is False
+        assert mgr.pop_pending() == (r1, a1, 10)
+        assert mgr.has_send_capacity(1) is True
+
+
 _MATRIX_STATES: list[tuple[str, ClientState]] = [
     ("Inactive", Inactive()),
     ("Connecting", Connecting()),
@@ -1724,6 +1846,53 @@ class TestExhaustiveTransitionMatrix:
         ]
         for obj in instances:
             assert not hasattr(obj, "__dict__")
+
+
+class TestWatcherManager:
+    def test_update_and_collect_watchers(self) -> None:
+        mgr = WatcherManager()
+        w_data = MagicMock()
+        w_child = MagicMock()
+        w_pers = MagicMock()
+        w_prec = MagicMock()
+
+        mgr.update_for_response(GetData("/a/b", w_data))
+        mgr.update_for_response(GetChildren("/a/b", w_child))
+        mgr.update_for_response(
+            AddWatch("/a/b", w_pers, AddWatchMode.PERSISTENT)
+        )
+        mgr.update_for_response(
+            AddWatch("/a", w_prec, AddWatchMode.PERSISTENT_RECURSIVE)
+        )
+
+        # CHANGED (3) pops data watcher, keeps persistent & recursive
+        collected = mgr.collect_for_event(3, "/a/b")
+        assert collected is not None
+        assert set(collected) == {w_data, w_pers, w_prec}
+        assert len(mgr.data_watchers["/a/b"]) == 0
+
+        # CHILD (4) pops child watcher, keeps persistent (no recursive)
+        collected_child = mgr.collect_for_event(4, "/a/b")
+        assert collected_child is not None
+        assert set(collected_child) == {w_child, w_pers}
+        assert len(mgr.child_watchers["/a/b"]) == 0
+
+        # DELETED (2) collects persistent & recursive
+        collected_del = mgr.collect_for_event(2, "/a/b")
+        assert collected_del is not None
+        assert set(collected_del) == {w_pers, w_prec}
+
+        # Unknown event returns None
+        assert mgr.collect_for_event(999, "/a/b") is None
+
+        # RemoveWatches ANY clears all tables for path
+        mgr.update_for_response(RemoveWatches("/a/b", WatcherType.ANY))
+        assert "/a/b" not in mgr.persistent_watchers
+
+        # Reset returns remaining watchers and clears all tables
+        remaining = mgr.reset()
+        assert remaining == [w_prec]
+        assert len(mgr.persistent_recursive_watchers) == 0
 
 
 def test_driver_post_dispatch_and_is_stopping_or_stopped() -> None:
