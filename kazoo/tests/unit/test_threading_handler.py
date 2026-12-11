@@ -102,24 +102,22 @@ class TestThreadingAsync:
         assert async_result.exception is None
 
     def test_callback_queued(self) -> None:
-        mock_handler = Mock()
-        mock_handler.completion_queue = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
 
         async_result.rawlink(lambda a: a)
         async_result.set("val")
 
-        assert mock_handler.completion_queue.put.called
+        assert mock_handler._enqueue_completions.called
 
     def test_set_exception(self) -> None:
-        mock_handler = Mock()
-        mock_handler.completion_queue = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
         async_result.rawlink(lambda a: a)
         async_result.set_exception(ImportError("Error occurred"))
 
         assert isinstance(async_result.exception, ImportError)
-        assert mock_handler.completion_queue.put.called
+        assert mock_handler._enqueue_completions.called
 
     def test_get_wait_while_setting(self) -> None:
         mock_handler = Mock()
@@ -280,7 +278,7 @@ class TestThreadingAsync:
         th.join()
 
     def test_linkage(self) -> None:
-        mock_handler = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
         cv = threading.Event()
 
@@ -298,14 +296,14 @@ class TestThreadingAsync:
 
         async_result.rawlink(add_on)
         async_result.set(b"fred")
-        assert mock_handler.completion_queue.put.called
+        assert mock_handler._enqueue_completions.called
         async_result.unlink(add_on)
         cv.wait()
         assert async_result.value == b"fred"
         th.join()
 
     def test_linkage_not_ready(self) -> None:
-        mock_handler = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
 
         lst = []
@@ -314,12 +312,12 @@ class TestThreadingAsync:
             lst.append(True)
 
         async_result.set("fred")
-        assert not mock_handler.completion_queue.put.called
+        assert not mock_handler._enqueue_completions.called
         async_result.rawlink(add_on)
-        assert mock_handler.completion_queue.put.called
+        assert mock_handler._enqueue_completions.called
 
     def test_link_and_unlink(self) -> None:
-        mock_handler = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
 
         lst = []
@@ -328,10 +326,10 @@ class TestThreadingAsync:
             lst.append(True)
 
         async_result.rawlink(add_on)
-        assert not mock_handler.completion_queue.put.called
+        assert not mock_handler._enqueue_completions.called
         async_result.unlink(add_on)
         async_result.set("fred")
-        assert not mock_handler.completion_queue.put.called
+        assert not mock_handler._enqueue_completions.called
 
     def test_captured_exception(self) -> None:
         from kazoo.handlers.utils import capture_exceptions
@@ -351,7 +349,7 @@ class TestThreadingAsync:
     def test_no_capture_exceptions(self) -> None:
         from kazoo.handlers.utils import capture_exceptions
 
-        mock_handler = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
 
         lst = []
@@ -367,12 +365,12 @@ class TestThreadingAsync:
 
         regular_function()
 
-        assert not mock_handler.completion_queue.put.called
+        assert not mock_handler._enqueue_completions.called
 
     def test_wraps(self) -> None:
         from kazoo.handlers.utils import wrap
 
-        mock_handler = Mock()
+        mock_handler = Mock(spec=SequentialThreadingHandler)
         async_result = self._makeOne(mock_handler)
 
         lst = []
@@ -387,7 +385,7 @@ class TestThreadingAsync:
             return "hello"
 
         assert regular_function() == "hello"
-        assert mock_handler.completion_queue.put.called
+        assert mock_handler._enqueue_completions.called
         assert async_result.get() == "hello"
 
     def test_multiple_callbacks(self) -> None:

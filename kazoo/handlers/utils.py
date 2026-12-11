@@ -39,7 +39,31 @@ log = logging.getLogger(__name__)
 # want to change the code too much.
 _NONE = object()
 
-CallbackFunc = Callable[..., None]
+CallbackFunc = Callable[..., Any]
+
+
+def dispatch_async_callbacks(
+    handler: Any,
+    async_result: Any,
+    callbacks: list[CallbackFunc],
+) -> None:
+    """Execute or enqueue callbacks registered via :meth:`rawlink`.
+
+    When *handler* is running, callbacks are scheduled atomically on its
+    completion queue (synchronized against ``stop()`` for sequential
+    handlers). When stopped or absent, callbacks execute inline in order
+    with exceptions logged and isolated.
+    """
+    if not callbacks:
+        return
+    enqueue = getattr(handler, "_enqueue_completions", None)
+    if enqueue is not None and enqueue(async_result, callbacks):
+        return
+    for callback in callbacks:
+        try:
+            callback(async_result)
+        except Exception:
+            log.exception("Exception in AsyncResult callback")
 
 
 class AsyncResult(IAsyncResult):
@@ -175,17 +199,7 @@ class AsyncResult(IAsyncResult):
         If the handler is in running state this method only schedules
         the calls to be performed by the handler. If it's stopped,
         the callbacks are called right away."""
-
-        for callback in callbacks:
-            if self._handler.running:
-                self._handler.completion_queue.put(
-                    functools.partial(callback, self)
-                )
-            else:
-                try:
-                    callback(self)
-                except Exception:
-                    log.exception("Exception in AsyncResult callback")
+        dispatch_async_callbacks(self._handler, self, callbacks)
 
 
 def _set_fd_cloexec(fd: Socket) -> None:
