@@ -333,7 +333,10 @@ class TreeNode:
 
     def _reset_watchers(self) -> None:
         client = self._tree._client
-        for _watchers in (client._data_watchers, client._child_watchers):
+        for _watchers in (
+            client._watcher_manager.data_watchers,
+            client._watcher_manager.child_watchers,
+        ):
             _path = _prefix_root(client.chroot, self._path)
             _watcher = _watchers.get(_path, set())
             _watcher.discard(self._process_watch)
