@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import gevent
@@ -20,22 +20,12 @@ from gevent.lock import RLock
 from kazoo.exceptions import KazooTimeoutError
 from kazoo.handlers import utils
 from kazoo.handlers._base import _SequentialHandlerBase
-from kazoo.handlers.utils import selector_select
 from kazoo.interfaces import IHandler
 
 if TYPE_CHECKING:
     import selectors
 
-    from kazoo.interfaces import (
-        Event,
-        FdLike,
-        Lockable,
-        ReentrantLock,
-        Socket,
-        SpawnedFunc,
-    )
-
-_using_libevent = gevent.__version__.startswith("0.")
+    from kazoo.interfaces import Event, Lockable, ReentrantLock, SpawnedFunc
 
 log = logging.getLogger(__name__)
 
@@ -172,7 +162,6 @@ class SequentialGeventHandler(_SequentialHandlerBase, IHandler):
     name = "sequential_gevent_handler"
     _socket_module: ClassVar[Any] = socket
     queue_impl = gevent.queue.Queue
-    queue_empty = gevent.queue.Empty
     sleep_func = staticmethod(gevent.sleep)
     ssl_context_cls = gevent.ssl.SSLContext
 
@@ -189,21 +178,6 @@ class SequentialGeventHandler(_SequentialHandlerBase, IHandler):
     def yield_control(self) -> None:
         """Yield to the gevent hub so sibling greenlets can make progress."""
         gevent.sleep(0)
-
-    def select(
-        self, *args: Any, **kwargs: Any
-    ) -> tuple[Iterable[FdLike], Iterable[FdLike], Iterable[FdLike]]:
-        # FIXME use the correct arguments, not *args, *kwargs
-        return selector_select(
-            # Likely a bug in mypy (see
-            # https://github.com/python/mypy/issues/6799)
-            *args,
-            selectors_module=gevent.selectors,
-            **kwargs,  # type: ignore[misc]
-        )
-
-    def socket(self) -> Socket:
-        return utils.create_tcp_socket(socket)
 
     def event_object(self) -> Event:
         """Create an appropriate Event object"""

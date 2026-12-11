@@ -2,33 +2,21 @@
 
 from __future__ import annotations
 
-import errno
 import functools
 import logging
-import select
-import selectors
 import time
-from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
-
-from typing_extensions import ParamSpec
+from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeVar, cast
 
 from kazoo.exceptions import KazooTimeoutError
-from kazoo.interfaces import FdLike, IAsyncResult
+from kazoo.interfaces import IAsyncResult
 
 if TYPE_CHECKING:
     import ssl
     from types import ModuleType
 
     from kazoo.interfaces import Socket
-
-HAS_FNCTL = True
-try:
-    import fcntl
-except ImportError:  # pragma: nocover
-    HAS_FNCTL = False
 
 
 log = logging.getLogger(__name__)
@@ -200,74 +188,16 @@ class AsyncResult(IAsyncResult):
                 self._callbacks.remove(callback)
 
     def _do_callbacks(self, callbacks: list[CallbackFunc]) -> None:
-        """Execute the callbacks that were registered by :meth:`rawlink`.
-        If the handler is in running state this method only schedules
-        the calls to be performed by the handler. If it's stopped,
-        the callbacks are called right away."""
         dispatch_async_callbacks(self._handler, self, callbacks)
-
-
-def _set_fd_cloexec(fd: Socket) -> None:
-    flags = fcntl.fcntl(fd, fcntl.F_GETFD)
-    fcntl.fcntl(fd, fcntl.F_SETFD, flags | fcntl.FD_CLOEXEC)
 
 
 def _set_default_tcpsock_options(module: ModuleType, sock: Socket) -> None:
     sock.setsockopt(module.IPPROTO_TCP, module.TCP_NODELAY, 1)
-    if HAS_FNCTL:
-        _set_fd_cloexec(sock)
 
 
-def create_socket_pair(
-    module: ModuleType, port: int = 0
-) -> tuple[Socket, Socket]:
-    """Create socket pair.
-
-    If socket.socketpair isn't available, we emulate it.
-    """
-    # See if socketpair() is available.
-    have_socketpair = hasattr(module, "socketpair")
-    if have_socketpair:
-        client_sock, srv_sock = module.socketpair()
-        return client_sock, srv_sock
-
-    # Create a non-blocking temporary server socket
-    temp_srv_sock = module.socket()
-    temp_srv_sock.setblocking(False)
-    temp_srv_sock.bind(("", port))
-    port = temp_srv_sock.getsockname()[1]
-    temp_srv_sock.listen(1)
-
-    # Create non-blocking client socket
-    client_sock = module.socket()
-    client_sock.setblocking(False)
-    try:
-        client_sock.connect(("localhost", port))
-    except module.error as err:
-        # EWOULDBLOCK is not an error, as the socket is non-blocking
-        if err.errno != errno.EWOULDBLOCK:
-            raise
-
-    # Use select to wait for connect() to succeed.
-    timeout = 1
-    readable = select.select([temp_srv_sock], [], [], timeout)[0]
-    if temp_srv_sock not in readable:
-        raise Exception(
-            "Client socket not connected in %s second(s)" % (timeout)
-        )
-    srv_sock, _ = temp_srv_sock.accept()
-    return client_sock, srv_sock
-
-
-def create_tcp_socket(module: ModuleType) -> Socket:
-    """Create a TCP socket with the CLOEXEC flag set."""
-    type_ = module.SOCK_STREAM
-    if hasattr(module, "SOCK_CLOEXEC"):  # pragma: nocover
-        # if available, set cloexec flag during socket creation
-        type_ |= module.SOCK_CLOEXEC
-    sock: Socket = module.socket(module.AF_INET, type_)
-    _set_default_tcpsock_options(module, sock)
-    return sock
+def create_socket_pair(module: ModuleType) -> tuple[Socket, Socket]:
+    """Create a connected pair of sockets using ``module.socketpair()``."""
+    return cast("tuple[Socket, Socket]", module.socketpair())
 
 
 def create_tcp_connection(
@@ -277,11 +207,11 @@ def create_tcp_connection(
     ssl_context: ssl.SSLContext | None = None,
     server_hostname: str | None = None,
 ) -> Socket:
-    end = None
     if timeout is None:
-        # thanks to create_connection() developers for
-        # this ugliness...
+        # Match socket.create_connection()'s fallback to the default timeout.
         timeout = module.getdefaulttimeout()
+
+    end: float | None = None
     if timeout is not None:
         # Reject <= 0 and NaN because socket.settimeout(0) enables non-blocking
         # mode and NaN bypasses numeric comparisons.
@@ -387,85 +317,3 @@ def wrap(
         return captured_function
 
     return capture
-
-
-def fileobj_to_fd(fileobj: FdLike) -> int:
-    """Return a file descriptor from a file object.
-
-    Parameters:
-    fileobj -- file object or file descriptor
-
-    Returns:
-    corresponding file descriptor
-
-    Raises:
-    TypeError if the object is invalid
-    """
-    if isinstance(fileobj, int):
-        fd = fileobj
-    else:
-        # FIXME given the protocol I don't think the try/catch/int are
-        # required.
-        try:
-            fd = int(fileobj.fileno())
-        except (AttributeError, TypeError, ValueError):
-            raise TypeError("Invalid file object: {!r}".format(fileobj))
-    # FIXME Questionable, just let select deal with it.
-    if fd < 0:
-        raise TypeError("Invalid file descriptor: {}".format(fd))
-    return fd
-
-
-def selector_select(
-    rlist: Iterable[FdLike],
-    wlist: Iterable[FdLike],
-    xlist: Iterable[FdLike],
-    timeout: float | None = None,
-    selectors_module: ModuleType = selectors,
-) -> tuple[list[FdLike], list[FdLike], list[FdLike]]:
-    """Selector-based drop-in replacement for select to overcome select
-    limitation on a maximum filehandle value.
-    """
-    if timeout is not None:
-        if not isinstance(timeout, (int, float)):
-            raise TypeError("timeout must be a number")
-        if timeout < 0:
-            raise ValueError("timeout must be non-negative")
-
-    events_mapping = {
-        selectors_module.EVENT_READ: rlist,
-        selectors_module.EVENT_WRITE: wlist,
-    }
-    fd_events: defaultdict[int, int] = defaultdict(int)
-    fd_fileobjs: defaultdict[int, list[FdLike]] = defaultdict(list)
-
-    for event, fileobjs in events_mapping.items():
-        for fileobj in fileobjs:
-            fd = fileobj_to_fd(fileobj)
-            fd_events[fd] |= event
-            fd_fileobjs[fd].append(fileobj)
-
-    selector = selectors_module.DefaultSelector()
-    for fd, events in fd_events.items():
-        try:
-            selector.register(fd, events)
-        except (ValueError, OSError) as e:
-            # gevent can raise OSError
-            raise ValueError("Invalid event mask or fd") from e
-
-    revents: list[FdLike] = []
-    wevents: list[FdLike] = []
-    xevents: list[FdLike] = []
-    try:
-        ready = selector.select(timeout)
-    finally:
-        selector.close()
-
-    for info in ready:
-        k, events = info
-        if events & selectors_module.EVENT_READ:
-            revents.extend(fd_fileobjs[k.fd])
-        elif events & selectors_module.EVENT_WRITE:
-            wevents.extend(fd_fileobjs[k.fd])
-
-    return revents, wevents, xevents

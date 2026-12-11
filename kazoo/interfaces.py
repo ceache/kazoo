@@ -10,7 +10,7 @@ from __future__ import annotations
 import selectors
 import socket
 import ssl
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from typing_extensions import Buffer
@@ -47,16 +47,7 @@ class HasUnchroot(Protocol):
     def unchroot(self, path: str) -> str: ...
 
 
-class HasFileNo(Protocol):
-    """Protocol for objects that support a fileno method."""
-
-    def fileno(self) -> int: ...
-
-
-FdLike = int | HasFileNo
-
-
-class Socket(HasFileNo, Protocol):
+class Socket(Protocol):
     """Protocol for objects that provide a ``socket.socket``-like interface.
 
     Required because greenlet socket implementations (such as gevent's) do not
@@ -209,18 +200,6 @@ class IHandler(Protocol):
     def stop(self) -> None:
         """Stop the handler. Should block until the handler is safely
         stopped."""
-
-    def select(
-        self,
-        rlist: Iterable[FdLike],
-        wlist: Iterable[FdLike],
-        xlist: Iterable[FdLike],
-        timeout: float | None = None,
-    ) -> tuple[Iterable[FdLike], Iterable[FdLike], Iterable[FdLike]]:
-        """A select method that implements Python's select.select API"""
-
-    def socket(self) -> Socket:
-        """A socket method that implements Python's socket.socket API"""
 
     def create_selector(self) -> selectors.BaseSelector:
         """Return a new persistent :class:`selectors.BaseSelector` appropriate
