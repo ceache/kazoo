@@ -303,3 +303,25 @@ def test_retry_is_normal_method() -> None:
 
     assert client.retry(flaky, "ok") == "ok"
     assert attempts == 2
+
+
+def test_constructor_timeout_validation() -> None:
+    for bad_timeout in (
+        0,
+        0.0,
+        -1,
+        -0.5,
+        0.0005,
+        True,
+        False,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        "10",
+        None,
+    ):
+        with pytest.raises(ConfigurationError, match="timeout"):
+            KazooClient(timeout=bad_timeout)  # type: ignore[arg-type]
+
+    min_timeout_client = KazooClient(timeout=0.001)
+    assert min_timeout_client._session_timeout == 1
