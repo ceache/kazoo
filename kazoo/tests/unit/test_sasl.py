@@ -26,6 +26,7 @@ _SENSITIVE_FIELD_RE = re.compile(
 # sensitive-field regex but carry no credentials or opaque user options.
 _NON_SECRET_REPR_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
     {
+        ("Auth", "auth_type"),
         ("TLSConfig", "options"),
     }
 )

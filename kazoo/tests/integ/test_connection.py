@@ -13,8 +13,8 @@ from kazoo.exceptions import ConnectionLoss
 from kazoo.protocol.connection import _CONNECTION_DROP
 from kazoo.protocol.serialization import (
     Connect,
+    _write_string_into,
     int_struct,
-    write_string,
 )
 from kazoo.protocol.states import KazooState
 from kazoo.testing.common import _close_client
@@ -26,7 +26,7 @@ class Delete(namedtuple("Delete", "path version")):
 
     def serialize(self):
         b = bytearray()
-        b.extend(write_string(self.path))
+        _write_string_into(b, self.path)
         b.extend(int_struct.pack(self.version))
         return b
 
