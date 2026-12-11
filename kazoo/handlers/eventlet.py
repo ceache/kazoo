@@ -45,10 +45,6 @@ def _yield_before_after() -> Generator[None, None, None]:
         eventlet.sleep(0)  # type: ignore[no-untyped-call]
 
 
-class TimeoutError(Exception):
-    pass
-
-
 def _create_condition() -> Any:
     return green_threading.Condition(  # type: ignore[attr-defined]
         green_threading.Lock()  # type: ignore[attr-defined]
@@ -61,11 +57,7 @@ class AsyncResult(utils.AsyncResult):
     __slots__ = ()
 
     def __init__(self, handler: IHandler) -> None:
-        super().__init__(
-            handler,
-            _create_condition,
-            TimeoutError,
-        )
+        super().__init__(handler, _create_condition)
 
 
 class SequentialEventletHandler(_SequentialHandlerBase, IHandler):
@@ -102,7 +94,6 @@ class SequentialEventletHandler(_SequentialHandlerBase, IHandler):
     queue_impl = green_queue.LightQueue
     queue_empty = green_queue.Empty
     sleep_func = staticmethod(eventlet.sleep)
-    timeout_exception = TimeoutError
     ssl_context_cls = green_ssl.GreenSSLContext
 
     def __init__(self) -> None:

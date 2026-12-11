@@ -194,6 +194,54 @@ def test_builtin_handlers_satisfy_ihandler_protocol() -> None:
         _assert_handler(h_eventlet)
 
 
+def test_gevent_async_result_unified_timeout_and_wait() -> None:
+    gevent = pytest.importorskip("gevent")
+    from kazoo.exceptions import KazooTimeoutError
+    from kazoo.handlers.gevent import SequentialGeventHandler
+
+    handler = SequentialGeventHandler()
+    assert not hasattr(handler, "timeout_exception")
+
+    ar = handler.async_result()
+    assert ar.wait(timeout=0.01) is False
+
+    with pytest.raises(KazooTimeoutError):
+        ar.get(timeout=0.01)
+
+    with pytest.raises(KazooTimeoutError):
+        ar.get(block=False)
+
+    with pytest.raises(KazooTimeoutError):
+        ar.get_nowait()
+
+    # Outer gevent.Timeout must propagate untouched.
+    with pytest.raises(gevent.Timeout):
+        with gevent.Timeout(0.01):
+            ar.get(timeout=5.0)
+
+    # Settling with None still makes wait() return True and get() return None.
+    ar.set(None)
+    assert ar.wait(timeout=0.01) is True
+    assert ar.get() is None
+    assert ar.get_nowait() is None
+
+    # Settling with a value.
+    ar_val = handler.async_result()
+    ar_val.set("ok")
+    assert ar_val.wait(timeout=0.01) is True
+    assert ar_val.get() == "ok"
+    assert ar_val.get_nowait() == "ok"
+
+    # Settling with an exception.
+    ar_err = handler.async_result()
+    ar_err.set_exception(ValueError("boom"))
+    assert ar_err.wait(timeout=0.01) is True
+    with pytest.raises(ValueError, match="boom"):
+        ar_err.get()
+    with pytest.raises(ValueError, match="boom"):
+        ar_err.get_nowait()
+
+
 def test_handlers_expose_cooperative_ssl_context_cls_and_getaddrinfo() -> None:
     import socket
     import ssl

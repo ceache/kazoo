@@ -10,6 +10,8 @@ Public API
 
 .. autoexception:: KazooException
 
+.. autoexception:: KazooTimeoutError
+
 .. autoexception:: ZookeeperError
 
 .. autoexception:: AuthFailedError

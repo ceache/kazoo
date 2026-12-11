@@ -5,7 +5,7 @@ import socket
 import pytest
 
 from kazoo.client import KazooClient
-from kazoo.exceptions import ConfigurationError
+from kazoo.exceptions import ConfigurationError, KazooTimeoutError
 from kazoo.retry import KazooRetry
 
 
@@ -83,14 +83,10 @@ def test_set_hosts_root_chroot_normalization() -> None:
 
 
 def test_connection_timeout() -> None:
-    from kazoo.handlers.threading import (
-        KazooTimeoutError,
-    )
-
     client = KazooClient(hosts="127.0.0.1:9")
-    assert client.handler.timeout_exception is KazooTimeoutError
+    assert not hasattr(client.handler, "timeout_exception")
 
-    with pytest.raises(client.handler.timeout_exception):
+    with pytest.raises(KazooTimeoutError):
         client.start(0.1)
 
 
@@ -108,9 +104,8 @@ def test_invalid_hostname(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(socket, "getaddrinfo", _fail_getaddrinfo)
     client = KazooClient(hosts="nosuchhost/a")
-    timeout = client.handler.timeout_exception
     try:
-        with pytest.raises(timeout):
+        with pytest.raises(KazooTimeoutError):
             client.start(0.1)
     finally:
         client.stop()

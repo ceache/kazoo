@@ -944,7 +944,7 @@ class KazooClient:
 
         :param timeout: Time in seconds to wait for connection to
                         succeed.
-        :raises: :attr:`~kazoo.interfaces.IHandler.timeout_exception`
+        :raises: :exc:`~kazoo.exceptions.KazooTimeoutError`
                  if the connection wasn't established within `timeout`
                  seconds.
         :raises: :exc:`~kazoo.exceptions.AuthFailedError` if authentication
@@ -957,7 +957,7 @@ class KazooClient:
         async_result = self.start_async()
         try:
             async_result.get(timeout=timeout)
-        except Exception:
+        except BaseException:
             self.stop()
             self.close()
             raise
