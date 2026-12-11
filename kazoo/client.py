@@ -352,16 +352,7 @@ class KazooClient:
         self.auth_data = set(auth_data if auth_data else [])
         self.default_acl = default_acl
         self.randomize_hosts = randomize_hosts
-        # FIXME Note: hosts and chroot are set by set_hosts, which also checks
-        # for chroot changes at runtime, so we initialize them to None here to
-        # avoid confusion with the empty string that set_hosts would set them
-        # to. This is massively hacky as set_hosts is only called from here
-        # anyway, but I want to make this change minimally invasive.
-        # we should really do self.hosts, self.chroot = self.set_hosts(hosts)
-        # and have set_hosts return the hosts and chroot
-        self.hosts: list[tuple[str, int]] = None  # type: ignore[assignment]
-        self.chroot: str = None  # type: ignore[assignment]
-        self.set_hosts(hosts)
+        self.hosts, self.chroot = self._parse_hosts(hosts)
 
         self.use_ssl = use_ssl
         self.verify_certs = verify_certs
@@ -665,6 +656,17 @@ class KazooClient:
         established."""
         return self._live.is_set()
 
+    @staticmethod
+    def _parse_hosts(
+        hosts: str | list[str],
+    ) -> tuple[list[tuple[str, int]], str]:
+        parsed_hosts, chroot = collect_hosts(hosts)
+        if chroot:
+            normalized_chroot = normpath(chroot)
+        else:
+            normalized_chroot = ""
+        return parsed_hosts, normalized_chroot
+
     def set_hosts(
         self,
         hosts: str | list[str],
@@ -693,25 +695,16 @@ class KazooClient:
             zookeeper server cluster has undefined behavior.
 
         """
-
-        # Change the client setting for randomization if specified
-        if randomize_hosts is not None:
-            self.randomize_hosts = randomize_hosts
-
-        # Randomizing the list will be done at connect time
-        self.hosts, chroot = collect_hosts(hosts)
-
-        if chroot:
-            new_chroot = normpath(chroot)
-        else:
-            new_chroot = ""
-
-        if self.chroot is not None and new_chroot != self.chroot:
+        parsed_hosts, new_chroot = self._parse_hosts(hosts)
+        if new_chroot != self.chroot:
             raise ConfigurationError(
                 "Changing chroot at runtime is not currently supported"
             )
 
-        self.chroot = new_chroot
+        # Randomizing the list will be done at connect time
+        self.hosts = parsed_hosts
+        if randomize_hosts is not None:
+            self.randomize_hosts = randomize_hosts
 
     def add_listener(self, listener: ListenerFunc) -> None:
         """Add a function to be called for connection state changes.

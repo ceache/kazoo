@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from kazoo.hosts import collect_hosts
 
 
@@ -55,3 +57,86 @@ class TestHosts:
         )
         assert hosts == expected1
         assert chroot == expected2
+
+    def test_strips_leading_whitespace_on_list_chroot(self) -> None:
+        hosts, chroot = collect_hosts(["zk01:2181", " /chroot"])
+        assert hosts == [("zk01", 2181)]
+        assert chroot == "/chroot"
+
+    def test_strips_whitespace_on_string_chroot(self) -> None:
+        hosts, chroot = collect_hosts("zk01:2181/chroot ")
+        assert hosts == [("zk01", 2181)]
+        assert chroot == "/chroot"
+
+        hosts2, chroot2 = collect_hosts("zk01:2181/ ")
+        assert hosts2 == [("zk01", 2181)]
+        assert chroot2 is None
+
+        hosts3, chroot3 = collect_hosts(["zk01:2181", "/"])
+        assert hosts3 == [("zk01", 2181)]
+        assert chroot3 is None
+
+        hosts4, chroot4 = collect_hosts(["zk01:2181", " / "])
+        assert hosts4 == [("zk01", 2181)]
+        assert chroot4 is None
+
+    def test_default_port(self) -> None:
+        hosts, chroot = collect_hosts("zk01, [::1]")
+        assert hosts == [("zk01", 2181), ("::1", 2181)]
+        assert chroot is None
+
+    @pytest.mark.parametrize(
+        "bad_hosts",
+        [
+            [],
+            ["/chroot"],
+            "",
+            " ",
+            "a:2181, ",
+            "a:2181,",
+            ",a:2181",
+            [" "],
+            ["a:2181", " "],
+            ":2181",
+            "a:",
+            ["a:"],
+            "[::1]:",
+            "a:0",
+            ["a:0"],
+            "[::1]:0",
+            "a:-1",
+            "user@a:2181",
+            "user:pass@a:2181",
+            "@a:2181",
+            "a:2181?foo=bar",
+            "a:2181?",
+            "a:2181#frag",
+            "a:2181#",
+            ["a:2181?foo=bar"],
+            ["a:2181#frag"],
+            ["user:pass@a:2181"],
+            ["a:2181/chroot"],
+            ["a:2181/foo", "b:2181"],
+            ["/foo", "b:2181"],
+            ["a:2181", "/foo", "/bar"],
+            " /chroot",
+            "[::1]extra:2181",
+            "[::1]extra",
+            "[::1]:+2181",
+            "[::1]:21_81",
+            "[::1",
+            "local\nhost:2181",
+            "local\rhost:2181",
+            "local\thost:2181",
+            "foo bar:2181",
+            "127.0.0.1:+2181",
+            "127.0.0.1:21_81",
+            "127.0.0.1:\u0662\u0661\u0668\u0661",
+            "a:b:2181",
+        ],
+    )
+    def test_invalid_hosts_raise_value_error(
+        self, bad_hosts: str | list[str]
+    ) -> None:
+        with pytest.raises(ValueError):
+            collect_hosts(bad_hosts)
