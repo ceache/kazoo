@@ -19,7 +19,7 @@ from kazoo.protocol.states import ZnodeStat
 from kazoo.security import ACL, Id
 
 if TYPE_CHECKING:
-    from kazoo.client import KazooClient, WatchFunc
+    from kazoo.interfaces import HasUnchroot, WatchFunc
 
 # Struct objects with formats compiled
 bool_struct = struct.Struct("B")
@@ -458,7 +458,7 @@ class Transaction(namedtuple("Transaction", "operations")):
 
     @staticmethod
     def unchroot(
-        client: KazooClient, response: list[Transaction_Response]
+        client: HasUnchroot, response: list[Transaction_Response]
     ) -> list[Transaction_Response]:
         resp: list[Transaction_Response] = []
         for result in response:

@@ -31,9 +31,16 @@ from kazoo.exceptions import (
 from kazoo.handlers.threading import SequentialThreadingHandler
 from kazoo.handlers.utils import capture_exceptions, wrap
 from kazoo.hosts import collect_hosts
+from kazoo.interfaces import (
+    ListenerFunc as ListenerFunc,
+)
+from kazoo.interfaces import (
+    WatchFunc as WatchFunc,
+)
 from kazoo.loggingsupport import BLATHER
 from kazoo.protocol.connection import ConnectionHandler
 from kazoo.protocol.paths import _prefix_root, normpath
+from kazoo.protocol.paths import unchroot as _unchroot
 from kazoo.protocol.serialization import (
     AddWatch,
     Auth,
@@ -121,12 +128,6 @@ class LegacyRetryParams(TypedDict, total=False):
     retry_backoff: float
     retry_max_delay: float
 
-
-# Signature for functions called by add_listener
-ListenerFunc = Callable[[KazooState], bool | None]
-
-# Signatures for get, get_children and exists watches
-WatchFunc = Callable[[WatchedEvent], bool | None]
 
 GenericArgs = ParamSpec("GenericArgs")
 
@@ -1171,18 +1172,7 @@ class KazooClient:
 
     def unchroot(self, path: str) -> str:
         """Strip the chroot if applicable from the path."""
-        chroot = self.chroot.rstrip("/")
-        if not chroot:
-            return path
-        if path == chroot:
-            return "/"
-        if (
-            len(path) > len(chroot)
-            and path.startswith(chroot)
-            and path[len(chroot)] == "/"
-        ):
-            return path[len(chroot) :]
-        return path
+        return _unchroot(self.chroot or "", path)
 
     def sync_async(self, path: str) -> IAsyncResult:
         """Asynchronous sync.
