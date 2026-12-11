@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 import re
+import time
 import warnings
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
-from os.path import split
+from posixpath import split
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast, overload
 
 from typing_extensions import ParamSpec, Unpack, deprecated
@@ -32,11 +34,14 @@ from kazoo.loggingsupport import BLATHER
 from kazoo.protocol.connection import ConnectionHandler
 from kazoo.protocol.paths import _prefix_root, normpath
 from kazoo.protocol.serialization import (
+    AddWatch,
     Auth,
     CheckVersion,
     CloseInstance,
     Create,
     Create2,
+    CreateContainer,
+    CreateTTL,
     Delete,
     Exists,
     GetACL,
@@ -44,17 +49,21 @@ from kazoo.protocol.serialization import (
     GetChildren2,
     GetData,
     Reconfig,
+    RemoveWatches,
     SetACL,
     SetData,
     Sync,
     Transaction,
 )
 from kazoo.protocol.states import (
+    CLOSED_STATES,
+    AddWatchMode,
     Callback,
     EventType,
     KazooState,
     KeeperState,
     WatchedEvent,
+    WatcherType,
 )
 
 # convenience API
@@ -66,23 +75,25 @@ from kazoo.recipe.lock import Lock, ReadLock, Semaphore, WriteLock
 from kazoo.recipe.partitioner import SetPartitioner
 from kazoo.recipe.party import Party, ShallowParty
 from kazoo.recipe.queue import LockingQueue, Queue
-from kazoo.recipe.watchers import ChildrenWatch, DataWatch
+from kazoo.recipe.watchers import ChildrenWatch, DataWatch, ExistingDataWatch
 from kazoo.retry import KazooRetry
 from kazoo.security import ACL, OPEN_ACL_UNSAFE
 
 if TYPE_CHECKING:
     from types import TracebackType
+    from typing import Annotated
 
     from kazoo.handlers.gevent import SequentialGeventHandler
-    from kazoo.interfaces import Event, IAsyncResult, IHandler
+    from kazoo.interfaces import IAsyncResult, IHandler
     from kazoo.protocol.states import ZnodeStat
 
+    class _Gt:
+        def __init__(self, gt: int) -> None:
+            self.gt = gt
 
-CLOSED_STATES = (
-    KeeperState.EXPIRED_SESSION,
-    KeeperState.AUTH_FAILED,
-    KeeperState.CLOSED,
-)
+    PositiveInt = Annotated[int, _Gt(0)]
+
+
 ENVI_VERSION = re.compile(r"([\d\.]*).*", re.DOTALL)
 ENVI_VERSION_KEY = "zookeeper.version"
 log = logging.getLogger(__name__)
@@ -104,9 +115,9 @@ _RETRY_COMPAT_MAPPING = dict(
 
 
 class LegacyRetryParams(TypedDict, total=False):
-    max_retries: int
+    max_retries: int | None
     retry_delay: float
-    retry_backoff: int
+    retry_backoff: float
     retry_max_delay: float
 
 
@@ -121,15 +132,15 @@ GenericArgs = ParamSpec("GenericArgs")
 
 # Kazoo retry parameters
 class KazooRetryParams(TypedDict, total=False):
-    max_tries: int
+    max_tries: int | None
     delay: float
-    backoff: int
+    backoff: float
     max_jitter: float
     max_delay: float
     ignore_expire: bool
     sleep_func: Callable[[float], None]
-    deadline: float
-    interrupt: Callable[[], bool]
+    deadline: float | None
+    interrupt: Callable[[], bool] | None
 
 
 class KazooClient:
@@ -165,6 +176,7 @@ class KazooClient:
         use_ssl: bool = False,
         verify_certs: bool = True,
         check_hostname: bool = False,
+        concurrent_request_limit: PositiveInt | None = None,
     ) -> None: ...
 
     # FIXME This should be deprecated then killed
@@ -195,6 +207,7 @@ class KazooClient:
         use_ssl: bool = False,
         verify_certs: bool = True,
         check_hostname: bool = False,
+        concurrent_request_limit: PositiveInt | None = None,
         **kwargs: Unpack[LegacyRetryParams],
     ) -> None: ...
 
@@ -219,6 +232,7 @@ class KazooClient:
         use_ssl: bool = False,
         verify_certs: bool = True,
         check_hostname: bool = False,
+        concurrent_request_limit: PositiveInt | None = None,
         **kwargs: Unpack[LegacyRetryParams],
     ) -> None:
         """Create a :class:`KazooClient` instance. All time arguments
@@ -283,6 +297,10 @@ class KazooClient:
             certs verification
         :param check_hostname: when using SSL, check the hostname
             against the hostname in the cert
+        :param concurrent_request_limit:
+            Maximum number of concurrent in-flight requests permitted on the
+            connection to the ZooKeeper server. Must be a positive integer,
+            or ``None`` (the default) to disable rate limiting.
 
         Basic Example:
 
@@ -319,6 +337,14 @@ class KazooClient:
             The sasl_options option.
 
         """
+        extra_kwargs: dict[str, Any] = dict(kwargs)
+        unknown_kwargs = extra_kwargs.keys() - _RETRY_COMPAT_DEFAULTS.keys()
+        if unknown_kwargs:
+            raise TypeError(
+                "__init__() got unexpected keyword arguments: %s"
+                % (sorted(unknown_kwargs),)
+            )
+
         self.logger = logger or log
 
         # Record the handler strategy used
@@ -334,18 +360,11 @@ class KazooClient:
             )
 
         self.auth_data = set(auth_data if auth_data else [])
+        if default_acl is not None:
+            _validate_acl_sequence(default_acl, name="default_acl")
         self.default_acl = default_acl
         self.randomize_hosts = randomize_hosts
-        # FIXME Note: hosts and chroot are set by set_hosts, which also checks
-        # for chroot changes at runtime, so we initialize them to None here to
-        # avoid confusion with the empty string that set_hosts would set them
-        # to. This is massively hacky as set_hosts is only called from here
-        # anyway, but I want to make this change minimally invasive.
-        # we should really do self.hosts, self.chroot = self.set_hosts(hosts)
-        # and have set_hosts return the hosts and chroot
-        self.hosts: list[tuple[str, int]] = None  # type: ignore[assignment]
-        self.chroot: str = None  # type: ignore[assignment]
-        self.set_hosts(hosts)
+        self.hosts, self.chroot = self._parse_hosts(hosts)
 
         self.use_ssl = use_ssl
         self.verify_certs = verify_certs
@@ -354,6 +373,21 @@ class KazooClient:
         self.keyfile = keyfile
         self.keyfile_password = keyfile_password
         self.ca = ca
+        if concurrent_request_limit is not None and (
+            isinstance(concurrent_request_limit, bool)
+            or not isinstance(concurrent_request_limit, int)
+            or concurrent_request_limit <= 0
+        ):
+            raise ConfigurationError(
+                "concurrent_request_limit must be an int greater than 0"
+            )
+        self.concurrent_request_limit = concurrent_request_limit
+        if concurrent_request_limit is not None:
+            self.logger.debug(
+                "Zookeeper client rate-limited to %d concurrent requests",
+                concurrent_request_limit,
+            )
+
         # Curator like simplified state tracking, and listeners for
         # state transitions
         self._state: KeeperState = KeeperState.CLOSED
@@ -365,6 +399,12 @@ class KazooClient:
         self._data_watchers: defaultdict[str, set[WatchFunc]] = defaultdict(
             set
         )
+        self._persistent_watchers: defaultdict[str, set[WatchFunc]] = (
+            defaultdict(set)
+        )
+        self._persistent_recursive_watchers: defaultdict[
+            str, set[WatchFunc]
+        ] = defaultdict(set)
         self._reset()
         self.read_only = read_only
 
@@ -374,6 +414,16 @@ class KazooClient:
         else:
             self._reset_session()
 
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+            or int(timeout * 1000) <= 0
+        ):
+            raise ConfigurationError(
+                "timeout must be a finite positive number of at least 0.001s"
+            )
         # ZK uses milliseconds
         self._session_timeout = int(timeout * 1000)
 
@@ -384,74 +434,12 @@ class KazooClient:
         self._stopped = self.handler.event_object()
         self._stopped.set()
         self._writer_stopped.set()
+        self._conn_result: IAsyncResult | None = None
+        self._auth_error: Exception | None = None
 
-        # FIXME This is kind of gross but we need to set these to something so
-        # that the type checker will understand that they are set by the time
-        # they are used and that they have the right type.
-        # We would do better to use a few variables/functions instead of
-        # overloading self.retry but this is a bit less invasive to the code
-        # and the type checker can understand it with a few hacks
-        self.retry: KazooRetry = None  # type: ignore[assignment]
-        self._conn_retry: KazooRetry = None  # type: ignore[assignment]
-
-        if type(connection_retry) is dict:
-            self._conn_retry = KazooRetry(**connection_retry)
-        elif type(connection_retry) is KazooRetry:
-            self._conn_retry = connection_retry
-
-        if type(command_retry) is dict:
-            self.retry = KazooRetry(**command_retry)
-        elif type(command_retry) is KazooRetry:
-            self.retry = command_retry
-
-        if type(self._conn_retry) is KazooRetry:
-            if self.handler.sleep_func != self._conn_retry.sleep_func:
-                raise ConfigurationError(
-                    "Retry handler and event handler "
-                    " must use the same sleep func"
-                )
-
-        if type(self.retry) is KazooRetry:
-            if self.handler.sleep_func != self.retry.sleep_func:
-                raise ConfigurationError(
-                    "Command retry handler and event handler "
-                    "must use the same sleep func"
-                )
-
-        if self.retry is None or self._conn_retry is None:
-            # Note: because of the hacks at line 280, mypy thinks this is
-            # unreachable
-            old_retry_keys = dict(  # type: ignore[unreachable]
-                _RETRY_COMPAT_DEFAULTS
-            )
-            for key in old_retry_keys:
-                try:
-                    old_retry_keys[key] = kwargs.pop(key)
-                    warnings.warn(
-                        "Passing retry configuration param %s to the "
-                        "client directly is deprecated, please pass a "
-                        "configured retry object (using param %s)"
-                        % (key, _RETRY_COMPAT_MAPPING[key]),
-                        DeprecationWarning,
-                        stacklevel=2,
-                    )
-                except KeyError:
-                    pass
-
-            retry_keys = {}
-            for oldname, value in old_retry_keys.items():
-                retry_keys[_RETRY_COMPAT_MAPPING[oldname]] = value
-
-            if self._conn_retry is None:
-                self._conn_retry = KazooRetry(
-                    sleep_func=self.handler.sleep_func,
-                    **retry_keys,
-                )
-            if self.retry is None:
-                self.retry = KazooRetry(
-                    sleep_func=self.handler.sleep_func,
-                    **retry_keys,
-                )
+        self._conn_retry, self._retry = self._build_retry_policies(
+            connection_retry, command_retry, extra_kwargs
+        )
 
         # Managing legacy SASL options
         for scheme, auth in self.auth_data:
@@ -494,31 +482,12 @@ class KazooClient:
             sasl_options=sasl_options,
         )
 
-        # Every retry call should have its own copy of the retry helper
-        # to avoid shared retry counts
-        self._retry = self.retry
-
-        def _retry(
-            func: Callable[GenericArgs, KazooRetry.RETRY_RETURN],
-            *args: GenericArgs.args,
-            **kwargs: GenericArgs.kwargs,
-        ) -> KazooRetry.RETRY_RETURN:
-            return self._retry.copy()(func, *args, **kwargs)
-
-        # FIXME
-        # (expression has type "Callable[[VarArg(Any), KwArg(Any)], Any]",
-        # variable has type "KazooRetry") so basically self.retry needs to be
-        # set to that and then the type checker will understand that
-        # self.retry.copy() is a valid call. This is just a mess and needs the
-        # code rearranging to be more mypy friendly but this is the least
-        # invasive way to do it for now
-        self.retry = _retry  # type: ignore[assignment]
-
         self.Barrier = partial(Barrier, self)
         self.Counter = partial(Counter, self)
         self.DoubleBarrier = partial(DoubleBarrier, self)
         self.ChildrenWatch = partial(ChildrenWatch, self)
         self.DataWatch = partial(DataWatch, self)
+        self.ExistingDataWatch = partial(ExistingDataWatch, self)
         self.Election = partial(Election, self)
         self.NonBlockingLease = partial(NonBlockingLease, self)
         self.MultiNonBlockingLease = partial(MultiNonBlockingLease, self)
@@ -533,11 +502,114 @@ class KazooClient:
         self.ShallowParty = partial(ShallowParty, self)
 
         # If we got any unhandled keywords, complain like Python would
-        if kwargs:
+        if extra_kwargs:
             raise TypeError(
                 "__init__() got unexpected keyword arguments: %s"
-                % (kwargs.keys(),)
+                % (sorted(extra_kwargs.keys()),)
             )
+
+    def _build_retry_policies(
+        self,
+        connection_retry: object,
+        command_retry: object,
+        kwargs: dict[str, Any],
+    ) -> tuple[KazooRetry, KazooRetry]:
+        def _resolve(
+            value: object, param_name: str, mismatch_message: str
+        ) -> KazooRetry | None:
+            if value is None:
+                return None
+            if isinstance(value, Mapping):
+                retry_kwargs: dict[str, Any] = dict(value)
+                retry_kwargs.setdefault("sleep_func", self.handler.sleep_func)
+                retry_obj = KazooRetry(**retry_kwargs)
+            elif isinstance(value, KazooRetry):
+                retry_obj = value
+            else:
+                raise ConfigurationError(
+                    "%s must be a KazooRetry instance, mapping, or None, "
+                    "got %s" % (param_name, type(value).__name__)
+                )
+            if self.handler.sleep_func != retry_obj.sleep_func:
+                raise ConfigurationError(mismatch_message)
+            return retry_obj
+
+        conn_retry = _resolve(
+            connection_retry,
+            "connection_retry",
+            "Retry handler and event handler must use the same sleep func",
+        )
+        cmd_retry = _resolve(
+            command_retry,
+            "command_retry",
+            "Command retry handler and event handler "
+            "must use the same sleep func",
+        )
+
+        legacy_provided = [
+            key for key in _RETRY_COMPAT_DEFAULTS if key in kwargs
+        ]
+        if (
+            legacy_provided
+            and conn_retry is not None
+            and cmd_retry is not None
+        ):
+            raise ConfigurationError(
+                "Cannot specify legacy retry parameters (%s) when both "
+                "connection_retry and command_retry are provided"
+                % ", ".join(legacy_provided)
+            )
+
+        if conn_retry is None or cmd_retry is None:
+            old_retry_keys: dict[str, Any] = dict(_RETRY_COMPAT_DEFAULTS)
+            for key in old_retry_keys:
+                if key in kwargs:
+                    old_retry_keys[key] = kwargs.pop(key)
+                    warnings.warn(
+                        "Passing retry configuration param %s to the "
+                        "client directly is deprecated, please pass a "
+                        "configured retry object (using param %s)"
+                        % (key, _RETRY_COMPAT_MAPPING[key]),
+                        DeprecationWarning,
+                        stacklevel=3,
+                    )
+
+            retry_keys = {
+                _RETRY_COMPAT_MAPPING[oldname]: value
+                for oldname, value in old_retry_keys.items()
+            }
+
+            if conn_retry is None:
+                conn_retry = KazooRetry(
+                    sleep_func=self.handler.sleep_func,
+                    **retry_keys,
+                )
+            if cmd_retry is None:
+                cmd_retry = KazooRetry(
+                    sleep_func=self.handler.sleep_func,
+                    **retry_keys,
+                )
+
+        return conn_retry, cmd_retry
+
+    def retry(
+        self,
+        func: Callable[GenericArgs, KazooRetry.RETRY_RETURN],
+        *args: GenericArgs.args,
+        **kwargs: GenericArgs.kwargs,
+    ) -> KazooRetry.RETRY_RETURN:
+        """Runs the given function with the provided arguments, retrying
+        if it fails because the ZooKeeper connection is lost.
+
+        Every retry call uses its own copy of the retry helper to avoid
+        shared retry counts.
+
+        :param func: Function to call.
+        :param args: Positional arguments to call the function with.
+        :param kwargs: Keyword arguments to call the function with.
+
+        """
+        return self._retry.copy()(func, *args, **kwargs)
 
     def _reset(self) -> None:
         """Resets a variety of client states for a new connection."""
@@ -557,8 +629,16 @@ class KazooClient:
         for data_watchers in self._data_watchers.values():
             watchers.extend(data_watchers)
 
+        for persistent_watchers in self._persistent_watchers.values():
+            watchers.extend(persistent_watchers)
+
+        for pr_watchers in self._persistent_recursive_watchers.values():
+            watchers.extend(pr_watchers)
+
         self._child_watchers = defaultdict(set)
         self._data_watchers = defaultdict(set)
+        self._persistent_watchers = defaultdict(set)
+        self._persistent_recursive_watchers = defaultdict(set)
 
         ev = WatchedEvent(EventType.NONE, self._state, None)
         for watch in watchers:
@@ -597,6 +677,19 @@ class KazooClient:
         established."""
         return self._live.is_set()
 
+    @staticmethod
+    def _parse_hosts(
+        hosts: str | list[str],
+    ) -> tuple[list[tuple[str, int]], str]:
+        parsed_hosts, chroot = collect_hosts(hosts)
+        if chroot:
+            normalized_chroot = normpath(chroot)
+            if normalized_chroot == "/":
+                normalized_chroot = ""
+        else:
+            normalized_chroot = ""
+        return parsed_hosts, normalized_chroot
+
     def set_hosts(
         self,
         hosts: str | list[str],
@@ -625,25 +718,16 @@ class KazooClient:
             zookeeper server cluster has undefined behavior.
 
         """
-
-        # Change the client setting for randomization if specified
-        if randomize_hosts is not None:
-            self.randomize_hosts = randomize_hosts
-
-        # Randomizing the list will be done at connect time
-        self.hosts, chroot = collect_hosts(hosts)
-
-        if chroot:
-            new_chroot = normpath(chroot)
-        else:
-            new_chroot = ""
-
-        if self.chroot is not None and new_chroot != self.chroot:
+        parsed_hosts, new_chroot = self._parse_hosts(hosts)
+        if new_chroot != self.chroot:
             raise ConfigurationError(
                 "Changing chroot at runtime is not currently supported"
             )
 
-        self.chroot = new_chroot
+        # Randomizing the list will be done at connect time
+        self.hosts = parsed_hosts
+        if randomize_hosts is not None:
+            self.randomize_hosts = randomize_hosts
 
     def add_listener(self, listener: ListenerFunc) -> None:
         """Add a function to be called for connection state changes.
@@ -660,12 +744,7 @@ class KazooClient:
             should be used so that the listener can return immediately.
 
         """
-        # This check should be unnecessary but protects against people who are
-        # not using type checkers and accidentally passing in something that
-        # isn't callable. It should be removed.
-        if not (
-            listener and callable(listener)  # type: ignore[truthy-function]
-        ):
+        if not callable(listener):
             raise ConfigurationError("listener must be callable")
         self.state_listeners.add(listener)
 
@@ -712,10 +791,26 @@ class KazooClient:
                 "Zookeeper connection established, state: %s", state
             )
             self._live.set()
+            if self._conn_result is not None and not self._conn_result.ready():
+                self._conn_result.set(True)
             self._make_state_change(KazooState.CONNECTED)
         elif state in CLOSED_STATES:
             self.logger.info("Zookeeper session closed, state: %s", state)
             self._live.clear()
+            if self._conn_result is not None and not self._conn_result.ready():
+                if state == KeeperState.AUTH_FAILED:
+                    if isinstance(self._auth_error, AuthFailedError):
+                        err: Exception = self._auth_error
+                    elif self._auth_error is not None:
+                        err = AuthFailedError("Authentication failed")
+                        err.__cause__ = self._auth_error
+                    else:
+                        err = AuthFailedError("Authentication failed")
+                    self._conn_result.set_exception(err)
+                elif state == KeeperState.CLOSED:
+                    self._conn_result.set_exception(
+                        ConnectionClosedError("Connection closed")
+                    )
             self._make_state_change(KazooState.LOST)
             self._notify_pending(state)
             self._reset()
@@ -756,6 +851,10 @@ class KazooClient:
 
     def _safe_close(self) -> None:
         self.handler.stop()
+        if self._conn_result is not None and not self._conn_result.ready():
+            self._conn_result.set_exception(
+                ConnectionClosedError("Connection closed")
+            )
         timeout = self._session_timeout // 1000
         if timeout < 10:
             timeout = 10
@@ -805,6 +904,12 @@ class KazooClient:
             )
         return None
 
+    def _call_async(self, request: object) -> IAsyncResult:
+        """Create an async result, enqueue ``request``, and return it."""
+        async_result = self.handler.async_result()
+        self._call(request, async_result)
+        return async_result
+
     def start(self, timeout: float = 15.0) -> None:
         """Initiate connection to ZK.
 
@@ -813,33 +918,50 @@ class KazooClient:
         :raises: :attr:`~kazoo.interfaces.IHandler.timeout_exception`
                  if the connection wasn't established within `timeout`
                  seconds.
+        :raises: :exc:`~kazoo.exceptions.AuthFailedError` if authentication
+                 failed during connection establishment.
 
         """
-        event = self.start_async()
-        event.wait(timeout=timeout)
-        if not self.connected:
-            # We time-out, ensure we are disconnected
+        if self._live.is_set():
+            return
+
+        async_result = self.start_async()
+        try:
+            async_result.get(timeout=timeout)
+        except Exception:
             self.stop()
             self.close()
-            raise self.handler.timeout_exception("Connection time-out")
+            raise
 
         if self.chroot and not self.exists("/"):
             warnings.warn(
                 "No chroot path exists, the chroot path "
-                "should be created before normal use."
+                "should be created before normal use.",
+                stacklevel=2,
             )
 
-    def start_async(self) -> Event:
+    def start_async(self) -> IAsyncResult:
         """Asynchronously initiate connection to ZK.
 
-        :returns: An event object that can be checked to see if the
-                  connection is alive.
-        :rtype: :class:`~threading.Event` compatible object.
+        :returns: An :class:`~kazoo.interfaces.IAsyncResult` instance that
+                  resolves to `True` when connected or fails with an
+                  exception on terminal failure.
 
         """
-        # If we're already connected, ignore
+        # If we're already connected, return an already-completed result
         if self._live.is_set():
-            return self._live
+            if self._conn_result is None:
+                # Defensive fallback to catch poor mocking in KazooClient
+                # internals (tests or mocks that manually set self._live.set()
+                # without going through start_async()). In production,
+                # self._conn_result is always initialized during start_async()
+                # and should *never* be None while self._live is set.
+                self._conn_result = self.handler.async_result()
+                self._conn_result.set(True)
+            return self._conn_result
+
+        if self._conn_result is not None and not self._conn_result.ready():
+            return self._conn_result
 
         # Make sure we're safely closed
         self._safe_close()
@@ -848,13 +970,14 @@ class KazooClient:
         # thread indicator
         self._stopped.clear()
         self._writer_stopped.clear()
+        self._conn_result = self.handler.async_result()
 
         # Start the handler
         self.handler.start()
 
         # Start the connection
         self._connection.start()
-        return self._live
+        return self._conn_result
 
     def stop(self) -> None:
         """Gracefully stop this Zookeeper session.
@@ -874,11 +997,8 @@ class KazooClient:
         self._stopped.set()
         self._queue.append((CloseInstance, cast("IAsyncResult", None)))
         try:
-            # This assert should never fail since the connection should
-            # have been started but I'm not sure how to persaude mypy of that
-            self._connection._write_sock.send(  # type: ignore[union-attr]
-                b"\0"
-            )
+            if self._connection._write_sock is not None:
+                self._connection._write_sock.send(b"\0")
         finally:
             self._safe_close()
 
@@ -897,7 +1017,9 @@ class KazooClient:
         """
         self._connection.close()
 
-    def command(self, cmd: bytes = b"ruok") -> str:
+    _MAX_COMMAND_RESPONSE_BYTES = 16 * 1024 * 1024
+
+    def command(self, cmd: bytes | bytearray = b"ruok") -> str:
         """Sent a management command to the current ZK server.
 
         Examples are `ruok`, `envi` or `stat`.
@@ -906,6 +1028,7 @@ class KazooClient:
         :rtype: str
 
         :raises:
+            :exc:`TypeError` if `cmd` is not bytes or bytearray,
             :exc:`ConnectionLoss` if there is no connection open, or
             possibly a :exc:`socket.error` if there's a problem with
             the connection used just for this command.
@@ -913,17 +1036,27 @@ class KazooClient:
         .. versionadded:: 0.5
 
         """
+        if not isinstance(cmd, (bytes, bytearray)):
+            raise TypeError("cmd must be bytes or bytearray")
+
         if not self._live.is_set():
             raise ConnectionLoss("No connection to server")
 
-        sock_obj = self._connection._socket
-        assert sock_obj is not None
-        peer = sock_obj.getpeername()[:2]
+        try:
+            sock_obj = self._connection._socket
+            if sock_obj is None:
+                raise ConnectionLoss("No connection to server")
+            peer = sock_obj.getpeername()[:2]
+        except OSError as exc:
+            raise ConnectionLoss("No connection to server") from exc
+
         peer_host = peer[0]
+        timeout = self._session_timeout / 1000.0
+        deadline = time.monotonic() + timeout
         sock = self.handler.create_connection(
             peer,
             hostname=peer_host,
-            timeout=self._session_timeout / 1000.0,
+            timeout=timeout,
             use_ssl=self.use_ssl,
             ca=self.ca,
             certfile=self.certfile,
@@ -932,10 +1065,32 @@ class KazooClient:
             verify_certs=self.verify_certs,
             check_hostname=self.check_hostname,
         )
-        sock.sendall(cmd)
-        result = sock.recv(8192)
-        sock.close()
-        return result.decode("utf-8", "replace")
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError("command timed out")
+            sock.settimeout(remaining)
+            sock.sendall(bytes(cmd))
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("command timed out")
+                sock.settimeout(remaining)
+                chunk = sock.recv(8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > self._MAX_COMMAND_RESPONSE_BYTES:
+                    raise KazooException(
+                        "Command response exceeds maximum size "
+                        f"({self._MAX_COMMAND_RESPONSE_BYTES} bytes)"
+                    )
+                chunks.append(chunk)
+        finally:
+            sock.close()
+        return b"".join(chunks).decode("utf-8", "replace")
 
     def server_version(self, retries: int = 3) -> tuple[int, ...]:
         """Get the version of the currently connected ZK server.
@@ -961,42 +1116,24 @@ class KazooClient:
                     if k:
                         data_parsed[k] = v
             version = data_parsed.get(ENVI_VERSION_KEY, "")
-            # FIXME If you get an unexpected answer, you'll crash - not
-            # changing the code, so just ignoring the type error
-            version_digits = ENVI_VERSION.match(version).group(  # type: ignore[union-attr]
-                1
-            )
+            match = ENVI_VERSION.match(version)
+            if match is None:
+                return None
+            version_digits = match.group(1)
             try:
                 return tuple(int(d) for d in version_digits.split("."))
             except ValueError:
                 return None
 
-        def _is_valid(version: tuple[int, ...] | None) -> bool:
-            # All zookeeper versions should have at least major.minor
-            # version numbers; if we get one that doesn't it is likely not
-            # correct and was truncated...
-            if version and len(version) > 1:
-                return True
-            return False
-
-        # FIXME A better way of doing this would be to put the initial
-        # _try_fetch in the loop and inline _is_valid but I want to minimise
-        # code changes
-
-        # Try 1 + retries amount of times to get a version that we know
-        # will likely be acceptable...
-        version = _try_fetch()
-        if _is_valid(version):
-            # mypy doesn't recognise that _is_valid guarantees this
-            return version  # type: ignore[return-value]
-        for _i in range(0, retries):
+        # Try 1 + retries times to get a version with at least major.minor.
+        attempts = 1 + max(0, retries)
+        for _ in range(attempts):
             version = _try_fetch()
-            if _is_valid(version):
-                # mypy doesn't recognise that _is_valid guarantees this
-                return version  # type: ignore[return-value]
+            if version is not None and len(version) > 1:
+                return version
         raise KazooException(
             "Unable to fetch useable server"
-            " version after trying %s times" % (1 + max(0, retries))
+            " version after trying %s times" % attempts
         )
 
     def add_auth(self, scheme: str, credential: str) -> bool:
@@ -1023,28 +1160,28 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(scheme, str):
-            raise TypeError("Invalid type for 'scheme' (string expected)")
-        if not isinstance(credential, str):
-            raise TypeError("Invalid type for 'credential' (string expected)")
+        _require_str(scheme, "scheme")
+        _require_str(credential, "credential")
 
         # we need this auth data to re-authenticate on reconnect
         self.auth_data.add((scheme, credential))
 
-        async_result = self.handler.async_result()
-        self._call(Auth(0, scheme, credential), async_result)
-        return async_result
+        return self._call_async(Auth(0, scheme, credential))
 
     def unchroot(self, path: str) -> str:
         """Strip the chroot if applicable from the path."""
-        if not self.chroot:
+        chroot = self.chroot.rstrip("/")
+        if not chroot:
             return path
-        if self.chroot == path:
+        if path == chroot:
             return "/"
-        if path.startswith(self.chroot):
-            return path[len(self.chroot) :]
-        else:
-            return path
+        if (
+            len(path) > len(chroot)
+            and path.startswith(chroot)
+            and path[len(chroot)] == "/"
+        ):
+            return path[len(chroot) :]
+        return path
 
     def sync_async(self, path: str) -> IAsyncResult:
         """Asynchronous sync.
@@ -1052,6 +1189,8 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
+        _require_str(path, "path")
+
         async_result = self.handler.async_result()
 
         @wrap(async_result)
@@ -1092,6 +1231,8 @@ class KazooClient:
         sequence: bool = False,
         makepath: bool = False,
         include_data: Literal[False] = False,
+        container: bool = False,
+        ttl: int = 0,
     ) -> str: ...
 
     @overload
@@ -1104,6 +1245,8 @@ class KazooClient:
         sequence: bool = False,
         makepath: bool = False,
         include_data: Literal[True] = True,
+        container: bool = False,
+        ttl: int = 0,
     ) -> tuple[str, ZnodeStat]: ...
 
     def create(
@@ -1115,6 +1258,8 @@ class KazooClient:
         sequence: bool = False,
         makepath: bool = False,
         include_data: bool = False,
+        container: bool = False,
+        ttl: int = 0,
     ) -> str | tuple[str, ZnodeStat]:
         """Create a node with the given value as its data. Optionally
         set an ACL on the node.
@@ -1167,6 +1312,13 @@ class KazooClient:
             Include the :class:`~kazoo.protocol.states.ZnodeStat` of
             the node in addition to its real path. This option changes
             the return value to be a tuple of (path, stat).
+        :param container:
+            Boolean indicating whether to create a container node
+            (automatically removed by ZooKeeper once its last child is
+            deleted; requires ZooKeeper 3.6+).
+        :param ttl:
+            Time-to-live in milliseconds for a TTL node (``0`` disables
+            TTL; requires ZooKeeper 3.6+ with ``extendedTypesEnabled``).
 
         :returns: Real path of the new node, or tuple if `include_data`
                   is `True`
@@ -1192,8 +1344,10 @@ class KazooClient:
             The `makepath` option.
         .. versionadded:: 2.7
             The `include_data` option.
+        .. versionadded:: 2.9
+            The `container` and `ttl` options.
+
         """
-        acl = acl or self.default_acl
         return cast(
             "str | tuple[str, ZnodeStat]",
             self.create_async(
@@ -1204,6 +1358,8 @@ class KazooClient:
                 sequence=sequence,
                 makepath=makepath,
                 include_data=include_data,
+                container=container,
+                ttl=ttl,
             ).get(),
         )
 
@@ -1216,6 +1372,8 @@ class KazooClient:
         sequence: bool = False,
         makepath: bool = False,
         include_data: bool = False,
+        container: bool = False,
+        ttl: int = 0,
     ) -> IAsyncResult:
         """Asynchronously create a ZNode. Takes the same arguments as
         :meth:`create`.
@@ -1226,50 +1384,39 @@ class KazooClient:
             The makepath option.
         .. versionadded:: 2.7
             The `include_data` option.
+        .. versionadded:: 2.9
+            The `container` and `ttl` options.
         """
-        if acl is None and self.default_acl:
-            acl = self.default_acl
+        _require_bool(makepath, "makepath")
+        resolved_acl = _resolve_acl(acl, self.default_acl)
 
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if acl and (
-            isinstance(acl, ACL) or not isinstance(acl, (tuple, list))
-        ):
-            raise TypeError(
-                "Invalid type for 'acl' (acl must be a tuple/list of ACL's"
-            )
-        if value is not None and not isinstance(value, bytes):
-            raise TypeError("Invalid type for 'value' (must be a byte string)")
-        if not isinstance(ephemeral, bool):
-            raise TypeError("Invalid type for 'ephemeral' (bool expected)")
-        if not isinstance(sequence, bool):
-            raise TypeError("Invalid type for 'sequence' (bool expected)")
-        if not isinstance(makepath, bool):
-            raise TypeError("Invalid type for 'makepath' (bool expected)")
-        if not isinstance(include_data, bool):
-            raise TypeError("Invalid type for 'include_data' (bool expected)")
-
-        flags = 0
-        if ephemeral:
-            flags |= 1
-        if sequence:
-            flags |= 2
-        if acl is None:
-            acl = OPEN_ACL_UNSAFE
-
+        opcode = _create_opcode(
+            path,
+            value,
+            resolved_acl,
+            self.chroot,
+            ephemeral,
+            sequence,
+            include_data,
+            container,
+            ttl,
+        )
         async_result = self.handler.async_result()
 
         @capture_exceptions(async_result)
         def do_create() -> None:
-            result = self._create_async_inner(
-                path,
-                value,
-                acl,
-                flags,
-                trailing=sequence,
-                include_data=include_data,
-            )
-            result.rawlink(create_completion)
+            inner_async_result = self.handler.async_result()
+
+            call_result = self._call(opcode, inner_async_result)
+            if call_result is False:
+                # We hit a short-circuit exit on the _call. Because we are
+                # not using the original async_result here, we bubble the
+                # exception upwards to the do_create function in
+                # KazooClient.create so that it gets set on the correct
+                # async_result object
+                raise cast("Exception", inner_async_result.exception)
+
+            inner_async_result.rawlink(create_completion)
 
         @capture_exceptions(async_result)
         def retry_completion(result: IAsyncResult) -> None:
@@ -1281,65 +1428,42 @@ class KazooClient:
             result: IAsyncResult,
         ) -> str | tuple[str, ZnodeStat] | None:
             try:
-                if include_data:
-                    new_path, stat = result.get()
-                    return self.unchroot(new_path), stat
-                else:
+                if opcode.type == Create.type:
                     return self.unchroot(result.get())
+                new_path, stat = result.get()
+                unchrooted = self.unchroot(new_path)
+                if include_data:
+                    return unchrooted, stat
+                return unchrooted
             except NoNodeError:
                 if not makepath:
                     raise
                 if sequence and path.endswith("/"):
                     parent = path.rstrip("/")
                 else:
-                    parent, _ = split(path)
-                self.ensure_path_async(parent, acl).rawlink(retry_completion)
+                    parent, _ = split(path.rstrip("/"))
+                self.ensure_path_async(parent, resolved_acl).rawlink(
+                    retry_completion
+                )
                 return None
 
         do_create()
         return async_result
 
-    def _create_async_inner(
-        self,
-        path: str,
-        value: bytes | None,
-        acl: Sequence[ACL],
-        flags: int,
-        trailing: bool = False,
-        include_data: bool = False,
-    ) -> IAsyncResult:
-        async_result = self.handler.async_result()
-        opcode = Create2 if include_data else Create
-
-        call_result = self._call(
-            opcode(
-                _prefix_root(self.chroot, path, trailing=trailing),
-                value,
-                acl,
-                flags,
-            ),
-            async_result,
-        )
-        if call_result is False:
-            # We hit a short-circuit exit on the _call. Because we are
-            # not using the original async_result here, we bubble the
-            # exception upwards to the do_create function in
-            # KazooClient.create so that it gets set on the correct
-            # async_result object
-            # Note: Do we actually need call_result? It seems like we could
-            # just check the state of the exception, and avoid the typing
-            # stuff.
-            raise async_result.exception  # type: ignore[misc]
-        return async_result
-
-    def ensure_path(self, path: str, acl: Sequence[ACL] | None = None) -> bool:
+    def ensure_path(
+        self, path: str, acl: Sequence[ACL] | None = None
+    ) -> str | Literal[True]:
         """Recursively create a path if it doesn't exist.
 
         :param path: Path of node.
         :param acl: Permissions for node.
+        :returns: The created path as a ``str`` if the node was created, or
+                  ``True`` if the node already existed.
 
         """
-        return cast("bool", self.ensure_path_async(path, acl).get())
+        return cast(
+            "str | Literal[True]", self.ensure_path_async(path, acl).get()
+        )
 
     def ensure_path_async(
         self, path: str, acl: Sequence[ACL] | None = None
@@ -1347,42 +1471,50 @@ class KazooClient:
         """Recursively create a path asynchronously if it doesn't
         exist. Takes the same arguments as :meth:`ensure_path`.
 
+        The returned :class:`~kazoo.interfaces.IAsyncResult` resolves to the
+        created path as a ``str`` if the node was created, or ``True`` if the
+        node already existed.
+
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         .. versionadded:: 1.1
 
         """
-        acl = acl or self.default_acl
+        _require_str(path, "path")
+        path = normpath(path)
+        resolved_acl = _resolve_acl(acl, self.default_acl)
         async_result = self.handler.async_result()
 
         @wrap(async_result)
-        def create_completion(result: IAsyncResult) -> bool:
+        def create_completion(result: IAsyncResult) -> str | Literal[True]:
             try:
-                return cast("bool", result.get())
+                return cast("str", result.get())
             except NodeExistsError:
                 return True
 
         @capture_exceptions(async_result)
-        def prepare_completion(next_path: str, result: IAsyncResult) -> None:
+        def prepare_completion(result: IAsyncResult) -> None:
             result.get()
-            self.create_async(next_path, acl=acl).rawlink(create_completion)
+            self.create_async(path, acl=resolved_acl).rawlink(
+                create_completion
+            )
 
         @wrap(async_result)
-        def exists_completion(
-            path: str, result: IAsyncResult
-        ) -> Literal[True] | None:
+        def exists_completion(result: IAsyncResult) -> Literal[True] | None:
             if result.get():
                 return True
             parent, node = split(path)
             if node:
-                self.ensure_path_async(parent, acl=acl).rawlink(
-                    partial(prepare_completion, path)
+                self.ensure_path_async(parent, acl=resolved_acl).rawlink(
+                    prepare_completion
                 )
             else:
-                self.create_async(path, acl=acl).rawlink(create_completion)
+                self.create_async(path, acl=resolved_acl).rawlink(
+                    create_completion
+                )
             return None
 
-        self.exists_async(path).rawlink(partial(exists_completion, path))
+        self.exists_async(path).rawlink(exists_completion)
 
         return async_result
 
@@ -1421,16 +1553,10 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if watch and not callable(watch):
-            raise TypeError("Invalid type for 'watch' (must be a callable)")
+        _require_str(path, "path")
+        _require_watch(watch)
 
-        async_result = self.handler.async_result()
-        self._call(
-            Exists(_prefix_root(self.chroot, path), watch), async_result
-        )
-        return async_result
+        return self._call_async(Exists(_prefix_root(self.chroot, path), watch))
 
     def get(
         self, path: str, watch: WatchFunc | None = None
@@ -1470,16 +1596,12 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if watch and not callable(watch):
-            raise TypeError("Invalid type for 'watch' (must be a callable)")
+        _require_str(path, "path")
+        _require_watch(watch)
 
-        async_result = self.handler.async_result()
-        self._call(
-            GetData(_prefix_root(self.chroot, path), watch), async_result
+        return self._call_async(
+            GetData(_prefix_root(self.chroot, path), watch)
         )
-        return async_result
 
     @overload
     def get_children(
@@ -1555,22 +1677,14 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if watch and not callable(watch):
-            raise TypeError("Invalid type for 'watch' (must be a callable)")
-        if not isinstance(include_data, bool):
-            raise TypeError("Invalid type for 'include_data' (bool expected)")
+        _require_str(path, "path")
+        _require_watch(watch)
+        _require_bool(include_data, "include_data")
 
-        async_result = self.handler.async_result()
-        # FIXME? Do this as req = getc2 if include_data else getc
-        req: GetChildren | GetChildren2
-        if include_data:
-            req = GetChildren2(_prefix_root(self.chroot, path), watch)
-        else:
-            req = GetChildren(_prefix_root(self.chroot, path), watch)
-        self._call(req, async_result)
-        return async_result
+        req_cls = GetChildren2 if include_data else GetChildren
+        return self._call_async(
+            req_cls(_prefix_root(self.chroot, path), watch)
+        )
 
     def get_acls(self, path: str) -> tuple[list[ACL], ZnodeStat]:
         """Return the ACL and stat of the node of the given path.
@@ -1601,12 +1715,9 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
+        _require_str(path, "path")
 
-        async_result = self.handler.async_result()
-        self._call(GetACL(_prefix_root(self.chroot, path)), async_result)
-        return async_result
+        return self._call_async(GetACL(_prefix_root(self.chroot, path)))
 
     def set_acls(
         self, path: str, acls: Sequence[ACL], version: int = -1
@@ -1650,21 +1761,13 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if isinstance(acls, ACL) or not isinstance(acls, (tuple, list)):
-            raise TypeError(
-                "Invalid type for 'acl' (acl must be a tuple/list of ACL's)"
-            )
-        if not isinstance(version, int):
-            raise TypeError("Invalid type for 'version' (int expected)")
+        _require_str(path, "path")
+        _validate_acl_sequence(acls)
+        _require_int(version, "version")
 
-        async_result = self.handler.async_result()
-        self._call(
-            SetACL(_prefix_root(self.chroot, path), acls, version),
-            async_result,
+        return self._call_async(
+            SetACL(_prefix_root(self.chroot, path), acls, version)
         )
-        return async_result
 
     def set(
         self, path: str, value: bytes | None, version: int = -1
@@ -1712,19 +1815,13 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if value is not None and not isinstance(value, bytes):
-            raise TypeError("Invalid type for 'value' (must be a byte string)")
-        if not isinstance(version, int):
-            raise TypeError("Invalid type for 'version' (int expected)")
+        _require_str(path, "path")
+        _require_bytes_or_none(value, "value")
+        _require_int(version, "version")
 
-        async_result = self.handler.async_result()
-        self._call(
-            SetData(_prefix_root(self.chroot, path), value, version),
-            async_result,
+        return self._call_async(
+            SetData(_prefix_root(self.chroot, path), value, version)
         )
-        return async_result
 
     def transaction(self) -> TransactionRequest:
         """Create and return a :class:`TransactionRequest` object
@@ -1779,9 +1876,13 @@ class KazooClient:
             returns a non-zero error code.
 
         """
-        if not isinstance(recursive, bool):
-            raise TypeError("Invalid type for 'recursive' (bool expected)")
+        _require_bool(recursive, "recursive")
         if recursive:
+            _require_int(version, "version")
+            if version != -1:
+                raise ValueError(
+                    "Cannot specify 'version' when 'recursive' is True"
+                )
             return self._delete_recursive(path)
         else:
             return self.delete_async(path, version).get()
@@ -1793,34 +1894,42 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if not isinstance(version, int):
-            raise TypeError("Invalid type for 'version' (int expected)")
-        async_result = self.handler.async_result()
-        self._call(
-            Delete(_prefix_root(self.chroot, path), version), async_result
+        _require_str(path, "path")
+        _require_int(version, "version")
+        return self._call_async(
+            Delete(_prefix_root(self.chroot, path), version)
         )
-        return async_result
 
     def _delete_recursive(self, path: str) -> Literal[True] | None:
+        _require_str(path, "path")
+        root = normpath(path)
         try:
-            children = self.get_children(path)
+            children = self.get_children(root)
         except NoNodeError:
             return True
 
-        if children:
-            for child in children:
-                if path == "/":
-                    child_path = path + child
-                else:
-                    child_path = path + "/" + child
+        # Explicit stack of (node_path, expanded) for iterative post-order.
+        stack: list[tuple[str, bool]] = [(root, True)]
+        prefix = "/" if root == "/" else root + "/"
+        for child in reversed(children):
+            stack.append((prefix + child, False))
 
-                self._delete_recursive(child_path)
-        try:
-            self.delete(path)
-        except NoNodeError:  # pragma: nocover
-            pass
+        while stack:
+            cur, expanded = stack.pop()
+            if expanded:
+                try:
+                    self.delete(cur)
+                except NoNodeError:  # pragma: nocover
+                    pass
+                continue
+            try:
+                sub_children = self.get_children(cur)
+            except NoNodeError:
+                continue
+            stack.append((cur, True))
+            sub_prefix = "/" if cur == "/" else cur + "/"
+            for child in reversed(sub_children):
+                stack.append((sub_prefix + child, False))
         return None
 
     def reconfig(
@@ -1907,7 +2016,7 @@ class KazooClient:
         joining: str | None,
         leaving: str | None,
         new_members: str | None,
-        from_config: int,
+        from_config: int = -1,
     ) -> IAsyncResult:
         """Asynchronously reconfig a cluster. Takes the same arguments as
         :meth:`reconfig`.
@@ -1915,19 +2024,163 @@ class KazooClient:
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
 
         """
-        if joining and not isinstance(joining, str):
-            raise TypeError("Invalid type for 'joining' (string expected)")
-        if leaving and not isinstance(leaving, str):
-            raise TypeError("Invalid type for 'leaving' (string expected)")
-        if new_members and not isinstance(new_members, str):
-            raise TypeError("Invalid type for 'new_members' (string expected)")
-        if not isinstance(from_config, int):
-            raise TypeError("Invalid type for 'from_config' (int expected)")
+        if joining is not None:
+            _require_str(joining, "joining")
+        if leaving is not None:
+            _require_str(leaving, "leaving")
+        if new_members is not None:
+            _require_str(new_members, "new_members")
+        _require_int(from_config, "from_config")
+
+        return self._call_async(
+            Reconfig(joining, leaving, new_members, from_config)
+        )
+
+    def add_watch(
+        self,
+        path: str,
+        watch: WatchFunc,
+        mode: AddWatchMode | int,
+    ) -> None:
+        """Add a watch.
+
+        This method adds persistent watches.  Unlike the data and
+        child watches which may be set by calls to
+        :meth:`KazooClient.exists`, :meth:`KazooClient.get`, and
+        :meth:`KazooClient.get_children`, persistent watches are not
+        removed after being triggered.
+
+        To remove a persistent watch, use
+        :meth:`KazooClient.remove_all_watches` with an argument of
+        :attr:`~kazoo.protocol.states.WatcherType.ANY`.
+
+        The `mode` argument determines whether or not the watch is
+        recursive.  To set a persistent watch, use
+        :class:`~kazoo.protocol.states.AddWatchMode.PERSISTENT`.  To set a
+        persistent recursive watch, use
+        :class:`~kazoo.protocol.states.AddWatchMode.PERSISTENT_RECURSIVE`.
+
+        :param path: Path of node to watch.
+        :param watch: Watch callback to set for future changes
+        :param mode: The mode to use
+                      (:class:`~kazoo.protocol.states.AddWatchMode.PERSISTENT`
+                      or
+                      :class:`~kazoo.protocol.states.AddWatchMode.PERSISTENT_RECURSIVE`).
+        :type mode: :class:`~kazoo.protocol.states.AddWatchMode` | int
+
+        :raises:
+            :exc:`TypeError` if arguments have invalid types.
+
+            :exc:`ValueError` if mode is not a valid
+            :class:`~kazoo.protocol.states.AddWatchMode`.
+
+            :exc:`~kazoo.exceptions.UnimplementedError` if the connected
+            ZooKeeper server does not support persistent watches
+            (requires ZooKeeper 3.6.0+).
+
+            :exc:`~kazoo.exceptions.ZookeeperError` if the server
+            returns a non-zero error code.
+        """
+        self.add_watch_async(path, watch, mode).get()
+
+    def add_watch_async(
+        self,
+        path: str,
+        watch: WatchFunc,
+        mode: AddWatchMode | int,
+    ) -> IAsyncResult:
+        """Asynchronously add a watch. Takes the same arguments as
+        :meth:`add_watch`.
+
+        :rtype: :class:`~kazoo.interfaces.IAsyncResult`
+        """
+        if not isinstance(path, str):
+            raise TypeError("Invalid type for 'path' (string expected)")
+        if not callable(watch):
+            raise TypeError("Invalid type for 'watch' (must be a callable)")
+        if isinstance(mode, bool) or not isinstance(mode, int):
+            raise TypeError("Invalid type for 'mode' (int expected)")
+        if mode not in (
+            AddWatchMode.PERSISTENT,
+            AddWatchMode.PERSISTENT_RECURSIVE,
+        ):
+            raise ValueError("Invalid value for 'mode'")
 
         async_result = self.handler.async_result()
-        reconfig = Reconfig(joining, leaving, new_members, from_config)
-        self._call(reconfig, async_result)
+        self._call(
+            AddWatch(_prefix_root(self.chroot, path), watch, mode),
+            async_result,
+        )
+        return async_result
 
+    def remove_all_watches(
+        self,
+        path: str,
+        watcher_type: WatcherType | int,
+    ) -> None:
+        """Remove watches from a path.
+
+        This removes all watches of a specified type (data, child,
+        any) from a given path.
+
+        The `watcher_type` argument specifies which type to use.  It
+        may be one of:
+
+        * :attr:`~kazoo.protocol.states.WatcherType.DATA`
+        * :attr:`~kazoo.protocol.states.WatcherType.CHILDREN`
+        * :attr:`~kazoo.protocol.states.WatcherType.ANY`
+
+        To remove persistent watches, specify a watcher type of
+        :attr:`~kazoo.protocol.states.WatcherType.ANY`.
+
+        :param path: Path of watch to remove.
+        :param watcher_type: The type of watch to remove.
+        :type watcher_type: :class:`~kazoo.protocol.states.WatcherType` | int
+
+        :raises:
+            :exc:`TypeError` if arguments have invalid types.
+
+            :exc:`ValueError` if watcher_type is not a valid
+            :class:`~kazoo.protocol.states.WatcherType`.
+
+            :exc:`~kazoo.exceptions.NoWatcherError` if no watcher exists
+            matching the criteria.
+
+            :exc:`~kazoo.exceptions.UnimplementedError` if the connected
+            ZooKeeper server does not support removing watches
+            (requires ZooKeeper 3.5.0+).
+
+            :exc:`~kazoo.exceptions.ZookeeperError` if the server
+            returns a non-zero error code.
+        """
+        self.remove_all_watches_async(path, watcher_type).get()
+
+    def remove_all_watches_async(
+        self,
+        path: str,
+        watcher_type: WatcherType | int,
+    ) -> IAsyncResult:
+        """Asynchronously remove watches. Takes the same arguments as
+        :meth:`remove_all_watches`.
+
+        :rtype: :class:`~kazoo.interfaces.IAsyncResult`
+        """
+        if not isinstance(path, str):
+            raise TypeError("Invalid type for 'path' (string expected)")
+        if isinstance(watcher_type, bool) or not isinstance(watcher_type, int):
+            raise TypeError("Invalid type for 'watcher_type' (int expected)")
+        if watcher_type not in (
+            WatcherType.ANY,
+            WatcherType.CHILDREN,
+            WatcherType.DATA,
+        ):
+            raise ValueError("Invalid value for 'watcher_type'")
+
+        async_result = self.handler.async_result()
+        self._call(
+            RemoveWatches(_prefix_root(self.chroot, path), watcher_type),
+            async_result,
+        )
         return async_result
 
 
@@ -1957,50 +2210,45 @@ class TransactionRequest:
         self.client = client
         self.operations: list[Any] = []
         self.committed = False
+        self._strip_stat_indices: set[int] = set()
 
     def create(
         self,
         path: str,
-        value: bytes = b"",
+        value: bytes | None = b"",
         acl: Sequence[ACL] | None = None,
         ephemeral: bool = False,
         sequence: bool = False,
+        include_data: bool = False,
+        container: bool = False,
+        ttl: int = 0,
     ) -> None:
         """Add a create ZNode to the transaction. Takes the same
         arguments as :meth:`KazooClient.create`, with the exception
         of `makepath`.
 
+        When committed, the corresponding result entry is the created path
+        string if ``include_data`` is ``False``, or ``(path, stat)`` if
+        ``include_data`` is ``True``.
+
         :returns: None
-
         """
-        if acl is None and self.client.default_acl:
-            acl = self.client.default_acl
+        resolved_acl = _resolve_acl(acl, self.client.default_acl)
 
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if acl and not isinstance(acl, (tuple, list)):
-            raise TypeError(
-                "Invalid type for 'acl' (acl must be a tuple/list of ACL's"
-            )
-        if not isinstance(value, bytes):
-            raise TypeError("Invalid type for 'value' (must be a byte string)")
-        if not isinstance(ephemeral, bool):
-            raise TypeError("Invalid type for 'ephemeral' (bool expected)")
-        if not isinstance(sequence, bool):
-            raise TypeError("Invalid type for 'sequence' (bool expected)")
-
-        flags = 0
-        if ephemeral:
-            flags |= 1
-        if sequence:
-            flags |= 2
-        if acl is None:
-            acl = OPEN_ACL_UNSAFE
-
-        self._add(
-            Create(_prefix_root(self.client.chroot, path), value, acl, flags),
-            None,
+        opcode = _create_opcode(
+            path,
+            value,
+            resolved_acl,
+            self.client.chroot,
+            ephemeral,
+            sequence,
+            include_data,
+            container,
+            ttl,
         )
+        self._add(opcode)
+        if not include_data and opcode.type != Create.type:
+            self._strip_stat_indices.add(len(self.operations) - 1)
 
     def delete(self, path: str, version: int = -1) -> None:
         """Add a delete ZNode to the transaction. Takes the same
@@ -2008,23 +2256,20 @@ class TransactionRequest:
         `recursive`.
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if not isinstance(version, int):
-            raise TypeError("Invalid type for 'version' (int expected)")
+        _require_str(path, "path")
+        _require_int(version, "version")
         self._add(Delete(_prefix_root(self.client.chroot, path), version))
 
-    def set_data(self, path: str, value: bytes, version: int = -1) -> None:
+    def set_data(
+        self, path: str, value: bytes | None, version: int = -1
+    ) -> None:
         """Add a set ZNode value to the transaction. Takes the same
         arguments as :meth:`KazooClient.set`.
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if not isinstance(value, bytes):
-            raise TypeError("Invalid type for 'value' (must be a byte string)")
-        if not isinstance(version, int):
-            raise TypeError("Invalid type for 'version' (int expected)")
+        _require_str(path, "path")
+        _require_bytes_or_none(value, "value")
+        _require_int(version, "version")
         self._add(
             SetData(_prefix_root(self.client.chroot, path), value, version)
         )
@@ -2036,10 +2281,8 @@ class TransactionRequest:
         does not match the specified version.
 
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if not isinstance(version, int):
-            raise TypeError("Invalid type for 'version' (int expected)")
+        _require_str(path, "path")
+        _require_int(version, "version")
         self._add(
             CheckVersion(_prefix_root(self.client.chroot, path), version)
         )
@@ -2052,8 +2295,31 @@ class TransactionRequest:
         """
         self._check_tx_state()
         self.committed = True
+        if not self._strip_stat_indices:
+            return self.client._call_async(Transaction(self.operations))
+
         async_object = self.client.handler.async_result()
-        self.client._call(Transaction(self.operations), async_object)
+        inner_result = self.client.handler.async_result()
+        strip_indices = frozenset(self._strip_stat_indices)
+
+        @wrap(async_object)
+        def _strip_stat(result: IAsyncResult) -> list[Any]:
+            return [
+                res[0]
+                if idx in strip_indices and isinstance(res, tuple)
+                else res
+                for idx, res in enumerate(result.get())
+            ]
+
+        if (
+            self.client._call(Transaction(self.operations), inner_result)
+            is False
+        ):
+            async_object.set_exception(
+                cast("Exception", inner_result.exception)
+            )
+            return async_object
+        inner_result.rawlink(_strip_stat)
         return async_object
 
     def commit(self) -> list[Any]:
@@ -2083,11 +2349,117 @@ class TransactionRequest:
         if self.committed:
             raise ValueError("Transaction already committed")
 
-    def _add(
-        self,
-        request: Any,
-        post_processor: Callable[[Any], Any] | None = None,
-    ) -> None:
+    def _add(self, request: Any) -> None:
         self._check_tx_state()
         self.client.logger.log(BLATHER, "Added %r to %r", request, self)
         self.operations.append(request)
+
+
+def _create_opcode(
+    path: str,
+    value: bytes | None,
+    acl: Sequence[ACL] | None,
+    chroot: str | None,
+    ephemeral: bool,
+    sequence: bool,
+    include_data: bool,
+    container: bool,
+    ttl: int,
+) -> Create | Create2 | CreateContainer | CreateTTL:
+    """Helper function.
+    Creates the create OpCode for regular `client.create()` operations as
+    well as in a `client.transaction()` context.
+    """
+    _require_str(path, "path")
+    resolved_acl = _resolve_acl(acl)
+    _require_bytes_or_none(value, "value")
+    _require_bool(ephemeral, "ephemeral")
+    _require_bool(sequence, "sequence")
+    _require_bool(include_data, "include_data")
+    _require_bool(container, "container")
+    if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 0:
+        raise TypeError("Invalid 'ttl' (integer >= 0 expected)")
+    if ttl and ephemeral:
+        raise TypeError("Invalid node creation: ephemeral & ttl")
+    if container and (ephemeral or sequence or ttl):
+        raise TypeError(
+            "Invalid node creation: container & ephemeral/sequence/ttl"
+        )
+
+    # Should match Zookeeper's CreateMode fromFlag
+    # https://github.com/apache/zookeeper/blob/master/zookeeper-server/
+    # src/main/java/org/apache/zookeeper/CreateMode.java#L112
+    flags = 0
+    if ephemeral:
+        flags |= 1
+    if sequence:
+        flags |= 2
+    if container:
+        flags = 4
+    if ttl:
+        flags = 6 if sequence else 5
+
+    # Figure out the OpCode we are going to send
+    full_path = _prefix_root(chroot or "", path, trailing=sequence)
+    if container:
+        return CreateContainer(full_path, value, resolved_acl, flags)
+    if ttl:
+        return CreateTTL(full_path, value, resolved_acl, flags, ttl)
+    if include_data:
+        return Create2(full_path, value, resolved_acl, flags)
+    return Create(full_path, value, resolved_acl, flags)
+
+
+def _require_str(value: object, name: str) -> None:
+    if not isinstance(value, str):
+        raise TypeError(f"Invalid type for {name!r} (string expected)")
+
+
+def _require_int(value: object, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"Invalid type for {name!r} (int expected)")
+
+
+def _require_bool(value: object, name: str) -> None:
+    if not isinstance(value, bool):
+        raise TypeError(f"Invalid type for {name!r} (bool expected)")
+
+
+def _require_bytes_or_none(value: object, name: str) -> None:
+    if value is not None and not isinstance(value, bytes):
+        raise TypeError(f"Invalid type for {name!r} (must be a byte string)")
+
+
+def _require_watch(watch: object, *, required: bool = False) -> None:
+    if (required or watch is not None) and not callable(watch):
+        raise TypeError("Invalid type for 'watch' (must be a callable)")
+
+
+def _validate_acl_sequence(acl: object, *, name: str = "acl") -> Sequence[ACL]:
+    if (
+        isinstance(acl, ACL)
+        or not isinstance(acl, (tuple, list))
+        or not all(isinstance(entry, ACL) for entry in acl)
+    ):
+        raise TypeError(
+            f"Invalid type for {name!r} (acl must be a tuple/list of ACL's)"
+        )
+    return acl
+
+
+def _resolve_acl(
+    acl: Sequence[ACL] | None,
+    default_acl: Sequence[ACL] | None = None,
+) -> Sequence[ACL]:
+    """Validate ``acl`` and resolve ``None`` or empty sequences to default."""
+    if acl is not None:
+        validated = _validate_acl_sequence(acl)
+        if validated:
+            return validated
+    if default_acl is not None:
+        validated_default = _validate_acl_sequence(
+            default_acl, name="default_acl"
+        )
+        if validated_default:
+            return validated_default
+    return OPEN_ACL_UNSAFE
