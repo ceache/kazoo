@@ -215,10 +215,10 @@ def _attach_fake_selector(
             self.keys.clear()
 
     sel = _FakeSelector()
-    conn._selector = sel  # type: ignore[assignment]
-    conn._socket = sock
+    conn._transport.selector = sel  # type: ignore[assignment]
+    conn._transport.socket = sock
     if read_sock is not None:
-        conn._read_sock = read_sock
+        conn._transport.read_sock = read_sock
     conn._setup_selector()
     return sel
 
@@ -286,7 +286,7 @@ class TestConnectionAuthExceptions:
         exchange = Mock()
         exchange.is_complete = False
         exchange.next_token.return_value = b"init-token"
-        connection._sasl_exchange = exchange
+        connection._loop.sasl_exchange = exchange
 
         with patch.object(ConnectionHandler, "_submit") as mock_submit:
             connection._step_sasl(challenge=None)
@@ -298,7 +298,7 @@ class TestConnectionAuthExceptions:
         assert async_obj is None
         assert xid == 1
         mock_submit.assert_called_once_with(
-            req, connection._connect_timeout, 1
+            req, connection._timers.connect_timeout, 1
         )
         connection._requests.fail_all(KeeperState.CONNECTING)
         assert len(connection._requests.pending) == 0
@@ -360,7 +360,7 @@ class TestConnectionXidMismatch:
             return len(chunk)
 
         sock.recv_into.side_effect = fake_recv_into
-        connection._socket = sock
+        connection._transport.socket = sock
         connection._read_handshake_packet()
         assert client.send_event.call_count == 1
         event = client.send_event.call_args[0][0]
@@ -374,7 +374,7 @@ class TestConnectionXidMismatch:
         client = _make_mock_client()
         retry = Mock()
         connection = ConnectionHandler(client, KazooRetry())
-        connection._current_retry = retry
+        connection._loop.current_retry = retry
         connection.execute_effect(ResetSessionData(KeeperState.CLOSED))
         retry.reset.assert_called_once()
 
@@ -398,7 +398,7 @@ class TestConnectionXidMismatch:
             return len(wire)
 
         sock.recv_into.side_effect = fake_recv_into
-        connection._socket = sock
+        connection._transport.socket = sock
 
         with pytest.raises(ConnectionDropped) as exc_info:
             connection._read_socket(read_timeout=1.0)
@@ -1052,7 +1052,7 @@ class TestRWServerSelection:
         client._get_ssl_context = Mock(return_value=fake_ctx)
         client.handler.create_connection.return_value = sock
         connection = ConnectionHandler(client, KazooRetry())
-        connection._host_ports = [("rw.example", "10.0.0.2", 2182)]
+        connection._loop.host_ports = [("rw.example", "10.0.0.2", 2182)]
 
         pinger = connection._server_pinger()
         result = pinger.probe_next()
@@ -1084,7 +1084,7 @@ class TestRWServerSelection:
             nonlocal calls
             calls += 1
             if calls == 1:
-                connection._rw_server = ("rw.example", "10.0.0.2", 2182)
+                connection._loop.rw_server = ("rw.example", "10.0.0.2", 2182)
                 raise RWServerAvailable()
             client._state_machine.state = Inactive()
 
@@ -1104,7 +1104,7 @@ class TestRWServerSelection:
             result = connection._connect_loop(retry)
 
         assert result is STOP_CONNECTING
-        assert connection._rw_server is None
+        assert connection._loop.rw_server is None
         assert client.handler.create_connection.call_args.kwargs == {
             "address": ("10.0.0.2", 2182),
             "timeout": 10.0,
@@ -1168,7 +1168,7 @@ class TestRWServerSelection:
 
         def fake_io_loop() -> None:
             if len(open_calls) == 1:
-                connection._rw_server = ("rw.example", "10.0.0.2", 2182)
+                connection._loop.rw_server = ("rw.example", "10.0.0.2", 2182)
                 raise RWServerAvailable()
             client._state_machine.state = Inactive()
 
@@ -1194,7 +1194,7 @@ class TestRWServerSelection:
             ("ro.example", "10.0.0.1", 2181),
             ("rw.example", "10.0.0.2", 2182),
         ]
-        assert connection._rw_server is None
+        assert connection._loop.rw_server is None
 
     def test_connect_loop_retries_rw_server_on_last_host_max_tries_1(
         self,
@@ -1219,7 +1219,7 @@ class TestRWServerSelection:
 
         def fake_io_loop() -> None:
             if len(open_calls) == 1:
-                connection._rw_server = ("rw.example", "10.0.0.2", 2182)
+                connection._loop.rw_server = ("rw.example", "10.0.0.2", 2182)
                 raise RWServerAvailable()
             client._state_machine.state = Inactive()
 
@@ -1245,18 +1245,18 @@ class TestRWServerSelection:
             ("ro.example", "10.0.0.1", 2181),
             ("rw.example", "10.0.0.2", 2182),
         ]
-        assert connection._rw_server is None
+        assert connection._loop.rw_server is None
 
     def test_zk_loop_finally_clears_stale_rw_server(self) -> None:
         """zk_loop clears stale _rw_server on exit across restarts."""
         client = _make_mock_client()
         client._state_machine.state = Inactive()
         connection = ConnectionHandler(client, KazooRetry())
-        connection._rw_server = ("stale-rw.example", "10.0.0.9", 2181)
+        connection._loop.rw_server = ("stale-rw.example", "10.0.0.9", 2181)
 
         connection.zk_loop()
 
-        assert connection._rw_server is None
+        assert connection._loop.rw_server is None
         assert connection.connection_stopped.is_set()
 
     def test_zk_loop_catches_retry_interrupted_silently(
@@ -1322,7 +1322,7 @@ class TestRWServerSelection:
     def test_read_packet_none_socket_raises_connection_dropped(self) -> None:
         client = _make_mock_client()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = None
+        conn._transport.socket = None
         with pytest.raises(ConnectionDropped, match="socket closed"):
             conn._read_packet(timeout=1.0)
 
@@ -1353,7 +1353,7 @@ class TestConnectionIOLoopDecomposition:
     def test_compute_poll_timeout_non_session(self) -> None:
         client = _make_mock_client()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._connect_timeout = 5.0
+        conn._timers.connect_timeout = 5.0
         timeout = conn._compute_poll_timeout()
         assert timeout == 5.0
 
@@ -1362,8 +1362,8 @@ class TestConnectionIOLoopDecomposition:
         client._state_machine = Mock()
         client._state_machine.state = Connected()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._read_timeout = 10.0
-        conn._last_send = 100.0
+        conn._timers.read_timeout = 10.0
+        conn._timers.last_send = 100.0
 
         with _patch_connection_monotonic(102.0):
             timeout = conn._compute_poll_timeout()
@@ -1371,7 +1371,7 @@ class TestConnectionIOLoopDecomposition:
 
         # Near-due and overdue non-ping deadlines must not be floored to
         # jitter_time (0.4s); they return the exact remaining time or 0.0.
-        conn._heartbeat_jitter = 0.4
+        conn._timers.heartbeat_jitter = 0.4
         # deadline = 100.0 + 10.0 / 2.0 - 0.4 = 104.6
         assert conn._compute_poll_timeout(now=104.55) == pytest.approx(0.05)
         assert conn._compute_poll_timeout(now=104.6) == 0.0
@@ -1389,7 +1389,7 @@ class TestConnectionIOLoopDecomposition:
             client._state_machine.state = Handshaking(
                 host="127.0.0.1", port=2181
             )
-            conn._phase_deadline = 100.0
+            conn._timers.phase_deadline = 100.0
             with _patch_connection_monotonic(99.9):
                 conn._dispatch_ready_events(set())
             assert events == []
@@ -1397,7 +1397,7 @@ class TestConnectionIOLoopDecomposition:
                 conn._dispatch_ready_events(set())
             assert len(events) == 1
             assert isinstance(events[0], ConnectionLostEvent)
-            conn._phase_deadline = None
+            conn._timers.phase_deadline = None
 
             # 2. zk_socket ready during Handshaking -> _read_handshake_packet
             events.clear()
@@ -1418,23 +1418,23 @@ class TestConnectionIOLoopDecomposition:
 
             # 3. wakeup ready during non-connected state drains wakeup directly
             events.clear()
-            conn._selector = Mock()
-            conn._read_sock = Mock()
-            conn._read_sock.recv.side_effect = [
+            conn._transport.selector = Mock()
+            conn._transport.read_sock = Mock()
+            conn._transport.read_sock.recv.side_effect = [
                 b"\0",
                 BlockingIOError(),
             ]
-            conn._selector.get_key.return_value = Mock(events=1)
+            conn._transport.selector.get_key.return_value = Mock(events=1)
             conn._dispatch_ready_events({"wakeup"})
-            assert conn._read_sock.recv.call_count == 1
+            assert conn._transport.read_sock.recv.call_count == 1
             assert len(events) == 0
 
             # 4. deadline expired while session active -> sends ping directly
             events.clear()
             client._state_machine.state = Connected()
-            conn._read_timeout = 10.0
-            conn._last_send = 95.0
-            conn._last_recv = 95.0
+            conn._timers.read_timeout = 10.0
+            conn._timers.last_send = 95.0
+            conn._timers.last_recv = 95.0
             pings: list[float] = []
             with (
                 patch.object(
@@ -1444,20 +1444,20 @@ class TestConnectionIOLoopDecomposition:
             ):
                 conn._dispatch_ready_events(set())
             assert len(pings) == 1
-            assert conn._ping_outstanding is True
+            assert conn._timers.ping_outstanding is True
             assert len(events) == 0
 
             # 5. Fast-path: zk_socket with active session bypasses SM
             events.clear()
-            conn._ping_outstanding = False
+            conn._timers.ping_outstanding = False
             read_called = False
 
             def fake_read_socket(*args: Any, **kwargs: Any) -> None:
                 nonlocal read_called
                 read_called = True
 
-            conn._last_send = 105.0
-            conn._last_recv = 105.0
+            conn._timers.last_send = 105.0
+            conn._timers.last_recv = 105.0
             with (
                 patch.object(
                     ConnectionHandler,
@@ -1497,7 +1497,7 @@ class TestConnectionIOLoopDecomposition:
         client._state_machine = Mock()
         client._state_machine.state = Handshaking(host="127.0.0.1", port=2181)
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
+        conn._transport.socket = Mock()
 
         steps = 0
 
@@ -1535,21 +1535,21 @@ class TestConnectionIOLoopDecomposition:
             try:
                 s_a.setblocking(False)
                 s_b.sendall(b"unread bytes")
-                conn._selector = client.handler.create_selector()
-                conn._socket = s_a
+                conn._transport.selector = client.handler.create_selector()
+                conn._transport.socket = s_a
                 conn._setup_selector()
                 client._state_machine.state = Connected(
                     host="127.0.0.1", port=2181, session_id=42
                 )
                 client.send_event(ev)
-                assert conn._socket is None
+                assert conn._transport.socket is None
                 # Even if a socket were still set in a non-active state,
                 # _run_io_loop exits immediately without spinning.
-                conn._socket = s_b
+                conn._transport.socket = s_b
                 if isinstance(ev, ConnectionLostEvent):
                     assert isinstance(client.state_machine, Suspended)
                 conn._run_io_loop()
-                conn._socket = None
+                conn._transport.socket = None
             finally:
                 conn._close_selector()
                 s_a.close()
@@ -1560,7 +1560,7 @@ class TestConnectionIOLoopDecomposition:
         client._state_machine = Mock()
         client._state_machine.state = Connected()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
+        conn._transport.socket = Mock()
 
         steps = 0
 
@@ -1568,7 +1568,7 @@ class TestConnectionIOLoopDecomposition:
             nonlocal steps
             steps += 1
             if steps == 2:
-                conn._socket = None
+                conn._transport.socket = None
 
         with patch.object(
             ConnectionHandler, "_poll_step", side_effect=fake_poll_step
@@ -1585,7 +1585,7 @@ class TestConnectionIOLoopDecomposition:
 
         # When write_sock is present, sends byte and returns True
         mock_sock = Mock()
-        conn._write_sock = mock_sock
+        conn._transport.write_sock = mock_sock
         assert conn.wake() is True
         mock_sock.send.assert_called_once_with(b"\0")
 
@@ -1635,7 +1635,7 @@ class TestConnectionIOLoopDecomposition:
         )
 
         # Send 10 of 20 bytes initially, then select times out past deadline
-        conn._heartbeat_jitter = 0.25
+        conn._timers.heartbeat_jitter = 0.25
         mock_sock.send.return_value = 10
         payload = b"0123456789abcdefghij"
         with patch(
@@ -1662,7 +1662,7 @@ class TestConnectionIOLoopDecomposition:
     def test_write_raises_connection_dropped_when_socket_is_none(self) -> None:
         client = _make_mock_client()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = None
+        conn._transport.socket = None
         with pytest.raises(ConnectionDropped, match="socket closed"):
             conn._write(b"data", timeout=0.1)
 
@@ -1690,8 +1690,8 @@ class TestConnectionIOLoopDecomposition:
         client.concurrent_request_limit = 10
         conn = ConnectionHandler(client, KazooRetry())
         sent_chunks: list[bytes] = []
-        conn._socket = Mock()
-        conn._socket.send.side_effect = lambda v: (
+        conn._transport.socket = Mock()
+        conn._transport.socket.send.side_effect = lambda v: (
             sent_chunks.append(bytes(v)) or len(v)
         )
 
@@ -1715,8 +1715,8 @@ class TestConnectionIOLoopDecomposition:
         client._state_machine = Mock()
         client._state_machine.state = Connected()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
-        conn._socket.send.side_effect = lambda v: len(v)
+        conn._transport.socket = Mock()
+        conn._transport.socket.send.side_effect = lambda v: len(v)
 
         r1, a1 = Ping(), Mock()
         conn._requests.enqueue(r1, a1)
@@ -1773,8 +1773,8 @@ class TestConnectionIOLoopDecomposition:
         client = _make_mock_client()
         client.concurrent_request_limit = 1
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
-        conn._socket.send.side_effect = lambda v: len(v)
+        conn._transport.socket = Mock()
+        conn._transport.socket.send.side_effect = lambda v: len(v)
 
         # Enqueue 1 request that fills capacity
         r1, a1 = Ping(), Mock()
@@ -1800,7 +1800,7 @@ class TestConnectionIOLoopDecomposition:
     def test_send_request_fails_requeued_tail_if_terminal(self) -> None:
         client = _make_mock_client()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
+        conn._transport.socket = Mock()
 
         # Enqueue two requests; simulate _write transitioning state to
         # Inactive and raising ConnectionDropped after the first large frame
@@ -1818,7 +1818,7 @@ class TestConnectionIOLoopDecomposition:
             client._state_machine.state = Inactive()
             raise OSError("closed mid-batch")
 
-        conn._socket.send.side_effect = fail_and_close
+        conn._transport.socket.send.side_effect = fail_and_close
 
         with pytest.raises(ConnectionDropped):
             conn._send_request(10.0)
@@ -1845,8 +1845,8 @@ class TestConnectionIOLoopDecomposition:
         client._request_manager = RequestManager(lock=lock)  # type: ignore[arg-type]
         client._state_machine.state = Connected()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
-        conn._socket.send.side_effect = lambda v: len(v)
+        conn._transport.socket = Mock()
+        conn._transport.socket.send.side_effect = lambda v: len(v)
 
         # Enqueue 80 requests (> max_batch=64 and > limit=70).
         for _ in range(80):
@@ -1861,10 +1861,10 @@ class TestConnectionIOLoopDecomposition:
         assert lock.acquires <= 6
 
         # Healthy steady-state poll timeout & health check skip _queue_lock.
-        conn._read_timeout = 10.0
-        conn._heartbeat_jitter = 0.5
-        conn._last_send = 100.0
-        conn._last_recv = 100.0
+        conn._timers.read_timeout = 10.0
+        conn._timers.heartbeat_jitter = 0.5
+        conn._timers.last_send = 100.0
+        conn._timers.last_recv = 100.0
         lock.acquires = 0
         timeout = conn._compute_poll_timeout(now=101.0)
         assert timeout == pytest.approx(3.5)
@@ -1902,7 +1902,7 @@ class TestConnectionIOLoopDecomposition:
         client = KazooClient(hosts="127.0.0.1:2181")
         sock = Mock()
         sock.send.side_effect = lambda v: len(v)
-        client._connection._socket = sock
+        client._connection._transport.socket = sock
         client._state_machine.state = Handshaking(host="127.0.0.1", port=2181)
         client.send_event(
             ConnectResponseReceived(Connect(0, 0, 10000, 42, b"pwd", False))
@@ -2009,7 +2009,7 @@ class TestConnectionIOLoopDecomposition:
             with patch.object(client.handler, "spawn", return_value=Mock()):
                 conn.start()
 
-            sel = conn._selector
+            sel = conn._transport.selector
             assert sel is not None
             # Registered per connection attempt, not by start()
             assert conn._wakeup_registered is False
@@ -2018,7 +2018,7 @@ class TestConnectionIOLoopDecomposition:
             s_a, s_b = socket.socketpair()
             try:
                 fd_a = s_a.fileno()
-                conn._socket = s_a
+                conn._transport.socket = s_a
                 conn._setup_selector()
                 assert fd_a in sel.get_map()
                 assert len(sel.get_map()) == 2
@@ -2027,7 +2027,7 @@ class TestConnectionIOLoopDecomposition:
                 from kazoo.protocol.connection import _ACTIVE_CONNECTION_LOOP
 
                 conn.execute_effect(CloseSocket())
-                assert conn._socket is s_a
+                assert conn._transport.socket is s_a
                 assert s_a.fileno() == fd_a
                 conn._drain_wakeup()
 
@@ -2039,8 +2039,8 @@ class TestConnectionIOLoopDecomposition:
                     conn.execute_effect(CloseSocket())
                 finally:
                     _ACTIVE_CONNECTION_LOOP.reset(token)
-                assert conn._selector is sel
-                assert conn._socket is None
+                assert conn._transport.selector is sel
+                assert conn._transport.socket is None
                 assert s_a.fileno() == -1
                 assert fd_a not in sel.get_map()
                 assert len(sel.get_map()) == 1
@@ -2051,12 +2051,12 @@ class TestConnectionIOLoopDecomposition:
 
             # close() shuts down the selector cleanly
             conn.connection_stopped.set()
-            conn._connection_routine = None
+            conn._loop.routine = None
             conn.close()
-            assert conn._selector is None
+            assert conn._transport.selector is None
         finally:
             conn.connection_stopped.set()
-            conn._connection_routine = None
+            conn._loop.routine = None
             if not conn.connection_closed.is_set():
                 conn.close()
 
@@ -2076,7 +2076,7 @@ class TestConnectionRecvIntoAndBurstScheduling:
         client = _make_mock_client(concurrent_request_limit=10)
         client._state_machine.state = Connected()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
+        conn._transport.socket = Mock()
 
         frames: list[bytes] = []
         results: list[Mock] = []
@@ -2098,7 +2098,7 @@ class TestConnectionRecvIntoAndBurstScheduling:
                 return len(burst)
             raise BlockingIOError
 
-        conn._socket.recv_into.side_effect = fake_recv_into
+        conn._transport.socket.recv_into.side_effect = fake_recv_into
 
         with patch.object(
             ConnectionHandler, "_select", return_value={"zk_socket"}
@@ -2121,7 +2121,7 @@ class TestConnectionRecvIntoAndBurstScheduling:
         client = _make_mock_client(concurrent_request_limit=10)
         client._state_machine.state = Connected()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
+        conn._transport.socket = Mock()
 
         frames: list[bytes] = []
         for xid in (1, 2, 3):
@@ -2135,7 +2135,7 @@ class TestConnectionRecvIntoAndBurstScheduling:
             buf[: len(burst)] = burst
             return len(burst)
 
-        conn._socket.recv_into.side_effect = fake_recv_into
+        conn._transport.socket.recv_into.side_effect = fake_recv_into
 
         with (
             patch.object(
@@ -2175,22 +2175,22 @@ class TestConnectionRecvIntoAndBurstScheduling:
         try:
             s_a.setblocking(False)
             s_b.setblocking(False)
-            conn._read_sock, conn._write_sock = (
+            conn._transport.read_sock, conn._transport.write_sock = (
                 client.handler.create_socket_pair()
             )
-            conn._read_sock.setblocking(False)
-            conn._write_sock.setblocking(False)
-            conn._selector = client.handler.create_selector()
-            conn._socket = s_a
-            conn._last_send = time.monotonic()
+            conn._transport.read_sock.setblocking(False)
+            conn._transport.write_sock.setblocking(False)
+            conn._transport.selector = client.handler.create_selector()
+            conn._transport.socket = s_a
+            conn._timers.last_send = time.monotonic()
             conn._setup_selector()
 
             # 1. Enqueue + wake(), then _poll_step() must drain wakeup so
             # _select(0.0) does NOT wake spuriously with {"wakeup"}.
             conn._requests.enqueue(Ping(), None)
             conn.wake()
-            conn._connect_timeout = 10.0
-            conn._read_timeout = 10.0
+            conn._timers.connect_timeout = 10.0
+            conn._timers.read_timeout = 10.0
             with patch.object(
                 ConnectionHandler, "_select", return_value=set()
             ) as mock_select:
@@ -2216,10 +2216,10 @@ class TestConnectionRecvIntoAndBurstScheduling:
             conn._close_selector()
             s_a.close()
             s_b.close()
-            if conn._read_sock is not None:
-                conn._read_sock.close()
-            if conn._write_sock is not None:
-                conn._write_sock.close()
+            if conn._transport.read_sock is not None:
+                conn._transport.read_sock.close()
+            if conn._transport.write_sock is not None:
+                conn._transport.write_sock.close()
 
     def test_replies_per_yield_triggers_yield_control_and_resets(
         self, patch_connection_random: Callable[[int], Mock]
@@ -2227,7 +2227,7 @@ class TestConnectionRecvIntoAndBurstScheduling:
         client = _make_mock_client(concurrent_request_limit=200)
         client._state_machine.state = Connected()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
+        conn._transport.socket = Mock()
 
         count = conn._REPLIES_PER_YIELD + 2
         frames: list[bytes] = []
@@ -2242,7 +2242,7 @@ class TestConnectionRecvIntoAndBurstScheduling:
             buf[: len(burst)] = burst
             return len(burst)
 
-        conn._socket.recv_into.side_effect = fake_recv_into
+        conn._transport.socket.recv_into.side_effect = fake_recv_into
 
         mock_randint = patch_connection_random(20)
         with patch.object(
@@ -2254,17 +2254,17 @@ class TestConnectionRecvIntoAndBurstScheduling:
         # Burst drain skips _compute_poll_timeout and caches heartbeat jitter.
         assert mock_randint.call_count == 1
         assert client.handler.yield_control.call_count == 1
-        assert conn._replies_since_select == 1
+        assert conn._io.replies_since_select == 1
 
         # Next empty _poll_step selects and resets _replies_since_select
         with patch.object(ConnectionHandler, "_select", return_value=set()):
             conn._poll_step()
-        assert conn._replies_since_select == 0
+        assert conn._io.replies_since_select == 0
 
         # _close_socket also resets _replies_since_select
-        conn._replies_since_select = 17
+        conn._io.replies_since_select = 17
         conn._close_socket()
-        assert conn._replies_since_select == 0
+        assert conn._io.replies_since_select == 0
 
     def test_write_reuses_persistent_selector_and_preserves_wakeup(
         self,
@@ -2278,13 +2278,13 @@ class TestConnectionRecvIntoAndBurstScheduling:
         try:
             s_a.setblocking(False)
             s_b.setblocking(False)
-            conn._read_sock, conn._write_sock = (
+            conn._transport.read_sock, conn._transport.write_sock = (
                 client.handler.create_socket_pair()
             )
-            conn._read_sock.setblocking(False)
-            conn._write_sock.setblocking(False)
-            conn._selector = client.handler.create_selector()
-            conn._socket = s_a
+            conn._transport.read_sock.setblocking(False)
+            conn._transport.write_sock.setblocking(False)
+            conn._transport.selector = client.handler.create_selector()
+            conn._transport.socket = s_a
             conn._setup_selector()
 
             # Write a wake byte BEFORE entering _write() slow path: must NOT
@@ -2293,7 +2293,7 @@ class TestConnectionRecvIntoAndBurstScheduling:
             create_spy = Mock(wraps=client.handler.create_selector)
             client.handler.create_selector = create_spy  # type: ignore[method-assign]
 
-            real_sel = conn._selector
+            real_sel = conn._transport.selector
             modifies: list[int] = []
             orig_modify = real_sel.modify
 
@@ -2306,7 +2306,7 @@ class TestConnectionRecvIntoAndBurstScheduling:
             mock_sock = Mock(wraps=s_a)
             # 3 chunks -> 1 modify to READ|WRITE, 0 between chunks, 1 restore
             mock_sock.send.side_effect = [3, 3, 4]
-            conn._socket = mock_sock
+            conn._transport.socket = mock_sock
             real_sel.unregister(s_a)
             real_sel.register(
                 mock_sock, selectors.EVENT_READ, data="zk_socket"
@@ -2331,12 +2331,12 @@ class TestConnectionRecvIntoAndBurstScheduling:
         finally:
             conn._close_socket()
             conn._close_selector()
-            if conn._read_sock is not None:
-                conn._read_sock.close()
-                conn._read_sock = None
-            if conn._write_sock is not None:
-                conn._write_sock.close()
-                conn._write_sock = None
+            if conn._transport.read_sock is not None:
+                conn._transport.read_sock.close()
+                conn._transport.read_sock = None
+            if conn._transport.write_sock is not None:
+                conn._transport.write_sock.close()
+                conn._transport.write_sock = None
             s_a.close()
             s_b.close()
 
@@ -2366,7 +2366,7 @@ class TestConnectionRecvIntoAndBurstScheduling:
     def test_eof_with_partial_frame_resets_decoder(self) -> None:
         client = _make_mock_client()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
+        conn._transport.socket = Mock()
 
         partial_hdr = int_struct.pack(64)[:2]
         calls = 0
@@ -2379,7 +2379,7 @@ class TestConnectionRecvIntoAndBurstScheduling:
                 return len(partial_hdr)
             return 0
 
-        conn._socket.recv_into.side_effect = fake_recv_into
+        conn._transport.socket.recv_into.side_effect = fake_recv_into
 
         with pytest.raises(
             ConnectionDropped, match="socket connection broken"
@@ -2409,7 +2409,7 @@ class TestConnectionRecvIntoAndBurstScheduling:
     def test_read_packet_returns_none_on_partial_read(self) -> None:
         client = _make_mock_client()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
+        conn._transport.socket = Mock()
         conn._requests.pending.append((GetData("/x", None), Mock(), 7))
 
         wire = self._make_getdata_wire(7, b"x" * 100)
@@ -2429,7 +2429,7 @@ class TestConnectionRecvIntoAndBurstScheduling:
             buf[: len(piece)] = piece
             return len(piece)
 
-        conn._socket.recv_into.side_effect = fake_recv_into
+        conn._transport.socket.recv_into.side_effect = fake_recv_into
 
         assert conn._read_packet(timeout=2.5) is None
         assert conn._read_packet(timeout=2.5) is None
@@ -2444,10 +2444,10 @@ class TestConnectionRecvIntoAndBurstScheduling:
 
         client = _make_mock_client()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
-        conn._ssl_socket = conn._socket
-        conn._socket.pending.return_value = 0
-        conn._socket.recv_into.side_effect = ssl.SSLWantReadError(
+        conn._transport.socket = Mock()
+        conn._transport.ssl_socket = conn._transport.socket
+        conn._transport.socket.pending.return_value = 0
+        conn._transport.socket.recv_into.side_effect = ssl.SSLWantReadError(
             ssl.SSL_ERROR_WANT_READ, "want read"
         )
 
@@ -2470,15 +2470,15 @@ class TestConnectionRecvIntoAndBurstScheduling:
         try:
             s_client.setblocking(False)
             s_server.setblocking(False)
-            conn._selector = client.handler.create_selector()
-            conn._read_sock, conn._write_sock = (
+            conn._transport.selector = client.handler.create_selector()
+            conn._transport.read_sock, conn._transport.write_sock = (
                 client.handler.create_socket_pair()
             )
-            conn._read_sock.setblocking(False)
-            conn._write_sock.setblocking(False)
-            conn._socket = s_client
-            conn._read_timeout = 1.0
-            conn._last_send = time.monotonic()
+            conn._transport.read_sock.setblocking(False)
+            conn._transport.write_sock.setblocking(False)
+            conn._transport.socket = s_client
+            conn._timers.read_timeout = 1.0
+            conn._timers.last_send = time.monotonic()
             conn._setup_selector()
 
             # Oversize reply larger than default max_buffer + REPLY_OVERHEAD
@@ -2524,10 +2524,10 @@ class TestConnectionRecvIntoAndBurstScheduling:
             conn._close_selector()
             s_client.close()
             s_server.close()
-            if conn._read_sock is not None:
-                conn._read_sock.close()
-            if conn._write_sock is not None:
-                conn._write_sock.close()
+            if conn._transport.read_sock is not None:
+                conn._transport.read_sock.close()
+            if conn._transport.write_sock is not None:
+                conn._transport.write_sock.close()
 
     def test_read_response_error_and_max_buffer_plumbing(self) -> None:
         assert issubclass(ReplyTooLargeError, KazooException)
@@ -2595,9 +2595,9 @@ class TestWakeupOutsideSelect:
     @staticmethod
     def _assert_wakeup_released(conn: ConnectionHandler) -> None:
         assert conn._wakeup_registered is False
-        assert conn._read_sock is not None
+        assert conn._transport.read_sock is not None
         with pytest.raises(BlockingIOError):
-            conn._read_sock.recv(1)
+            conn._transport.read_sock.recv(1)
 
     def test_routine_exit_releases_wakeup(self) -> None:
         """Nothing is left registered or unread when retries run out."""
@@ -2616,7 +2616,7 @@ class TestWakeupOutsideSelect:
             assert isinstance(client.state_machine, Inactive)
             self._assert_wakeup_released(conn)
         finally:
-            conn._connection_routine = None
+            conn._loop.routine = None
             conn.close()
 
     def test_stop_after_routine_exit_releases_wakeup(self) -> None:
@@ -2636,7 +2636,7 @@ class TestWakeupOutsideSelect:
             self._assert_wakeup_released(conn)
         finally:
             conn.connection_stopped.set()
-            conn._connection_routine = None
+            conn._loop.routine = None
             conn.close()
 
     def test_gevent_wake_during_backoff_does_not_spin_hub(self) -> None:
@@ -2688,8 +2688,8 @@ class TestWakeupOutsideSelect:
 
             # What submitting a request during an outage does.
             assert client._connection.wake() is True
-            sel = client._connection._selector
-            read_sock = client._connection._read_sock
+            sel = client._connection._transport.selector
+            read_sock = client._connection._transport.read_sock
             if sel is not None and read_sock is not None:
                 assert read_sock not in sel.get_map()
             hub = gevent.get_hub()
@@ -2710,7 +2710,7 @@ class TestWakeupOutsideSelect:
         stuck_thread.start()
         try:
             conn.connection_stopped.clear()
-            conn._connection_routine = stuck_thread
+            conn._loop.routine = stuck_thread
 
             start = time.monotonic()
             stopped = conn.stop(timeout=0.05)
@@ -2718,12 +2718,12 @@ class TestWakeupOutsideSelect:
 
             assert stopped is False
             assert elapsed < 0.5
-            assert conn._connection_routine is stuck_thread
+            assert conn._loop.routine is stuck_thread
         finally:
             release.set()
             stuck_thread.join(timeout=2.0)
             conn.connection_stopped.set()
-            conn._connection_routine = None
+            conn._loop.routine = None
 
     @pytest.mark.parametrize("backend", ["gevent", "eventlet"])
     @pytest.mark.parametrize(
@@ -2761,14 +2761,16 @@ class TestWakeupOutsideSelect:
         try:
             s_a.setblocking(False)
             s_b.setblocking(False)
-            conn._read_sock, conn._write_sock = handler.create_socket_pair()
-            conn._read_sock.setblocking(False)
-            conn._write_sock.setblocking(False)
-            conn._selector = handler.create_selector()
-            conn._socket = s_a
-            conn._connect_timeout = 30.0
-            conn._read_timeout = 30.0
-            conn._last_send = time.monotonic()
+            conn._transport.read_sock, conn._transport.write_sock = (
+                handler.create_socket_pair()
+            )
+            conn._transport.read_sock.setblocking(False)
+            conn._transport.write_sock.setblocking(False)
+            conn._transport.selector = handler.create_selector()
+            conn._transport.socket = s_a
+            conn._timers.connect_timeout = 30.0
+            conn._timers.read_timeout = 30.0
+            conn._timers.last_send = time.monotonic()
             conn._setup_selector()
             conn.connection_closed.clear()
             conn.connection_stopped.clear()
@@ -2812,7 +2814,7 @@ class TestWakeupOutsideSelect:
             with patch.object(
                 ConnectionHandler, "_select", side_effect=tracked_select
             ):
-                conn._connection_routine = handler.spawn(run_loop)
+                conn._loop.routine = handler.spawn(run_loop)
                 assert in_select.wait(timeout=2.0)
                 # Let the spawned greenlet enter the blocking select() call.
                 mod.sleep(0.02)
@@ -2830,7 +2832,7 @@ class TestWakeupOutsideSelect:
                 assert elapsed < 0.5
         finally:
             conn.connection_stopped.set()
-            conn._connection_routine = None
+            conn._loop.routine = None
             conn._close_socket()
             conn._release_wakeup()
             conn.close()
@@ -2949,8 +2951,8 @@ class TestWakeupOutsideSelect:
         # 3. Handshaking monotonic deadline expires even when trickle reads
         # return None on ready socket.
         client._state_machine.state = Handshaking(host="127.0.0.1", port=2181)
-        conn._connect_timeout = 5.0
-        conn._phase_deadline = 100.0
+        conn._timers.connect_timeout = 5.0
+        conn._timers.phase_deadline = 100.0
         with _patch_connection_monotonic(98.0):
             timeout = conn._compute_poll_timeout()
             assert timeout == pytest.approx(2.0)
@@ -2991,8 +2993,8 @@ class TestWakeupOutsideSelect:
         client = KazooClient(hosts="127.0.0.1:2181")
         conn = client._connection
         client._state_machine.state = Connected(host="127.0.0.1", port=2181)
-        conn._socket = Mock()
-        conn._socket.send.side_effect = lambda v: len(v)
+        conn._transport.socket = Mock()
+        conn._transport.socket.send.side_effect = lambda v: len(v)
         conn._requests.reset_xid(0)
 
         auth_res = client.handler.async_result()
@@ -3029,11 +3031,11 @@ class TestWakeupOutsideSelect:
         client = KazooClient(hosts="127.0.0.1:2181")
         conn = client._connection
         client._state_machine.state = Connected(host="127.0.0.1", port=2181)
-        conn._socket = Mock()
-        conn._socket.send.side_effect = lambda v: len(v)
-        conn._read_timeout = 10.0
-        conn._last_send = 100.0
-        conn._last_recv = 100.0
+        conn._transport.socket = Mock()
+        conn._transport.socket.send.side_effect = lambda v: len(v)
+        conn._timers.read_timeout = 10.0
+        conn._timers.last_send = 100.0
+        conn._timers.last_recv = 100.0
 
         # At t=106 (past read_timeout/2) with continuous wakeup sends advancing
         # _last_send, heartbeat ping must still be emitted.
@@ -3042,7 +3044,7 @@ class TestWakeupOutsideSelect:
             conn._compute_poll_timeout()
             conn._dispatch_ready_events({"wakeup"})
         assert isinstance(client.state_machine, Connected)
-        assert conn._ping_outstanding is True
+        assert conn._timers.ping_outstanding is True
 
         # At t=111 (past read_timeout since _last_recv=100) even with wakeup
         # ready, connection must raise KazooTimeoutError.
@@ -3143,7 +3145,7 @@ class TestWakeupOutsideSelect:
             assert ("release", False) in observed
         finally:
             conn.connection_stopped.set()
-            conn._connection_routine = None
+            conn._loop.routine = None
             conn.close()
 
     def test_outstanding_ping_deadline_follows_receives_not_sends(
@@ -3153,11 +3155,11 @@ class TestWakeupOutsideSelect:
         client = KazooClient(hosts="127.0.0.1:2181")
         conn = client._connection
         client._state_machine.state = Connected(host="127.0.0.1", port=2181)
-        conn._read_timeout = 6.0
-        conn._ping_outstanding = True
-        conn._ping_sent_at = 100.0
-        conn._last_send = 100.0
-        conn._last_recv = 100.0
+        conn._timers.read_timeout = 6.0
+        conn._timers.ping_outstanding = True
+        conn._timers.ping_sent_at = 100.0
+        conn._timers.last_send = 100.0
+        conn._timers.last_recv = 100.0
         patch_connection_random(1)
         lost: list[Any] = []
 
@@ -3175,7 +3177,7 @@ class TestWakeupOutsideSelect:
                 now += 0.5
 
                 def chunk(at_time: float = now) -> None:
-                    conn._last_recv = at_time
+                    conn._timers.last_recv = at_time
 
                 with (
                     at(now),
@@ -3188,7 +3190,7 @@ class TestWakeupOutsideSelect:
 
             # Once the stream stops, the ping is lost read_timeout/2 later,
             # even though requests keep going out meanwhile.
-            conn._last_send = now + 2.5
+            conn._timers.last_send = now + 2.5
             with at(now + 2.98):
                 assert conn._compute_poll_timeout() == pytest.approx(0.01)
                 conn._dispatch_ready_events(set())
@@ -3206,11 +3208,11 @@ class TestWakeupOutsideSelect:
         client = KazooClient(hosts="127.0.0.1:2181")
         conn = client._connection
         client._state_machine.state = Connected(host="127.0.0.1", port=2181)
-        conn._socket = Mock()
-        conn._socket.send.side_effect = lambda v: len(v)
-        conn._read_timeout = 6.67
-        conn._last_send = 1000.0
-        conn._last_recv = 1000.0
+        conn._transport.socket = Mock()
+        conn._transport.socket.send.side_effect = lambda v: len(v)
+        conn._timers.read_timeout = 6.67
+        conn._timers.last_send = 1000.0
+        conn._timers.last_recv = 1000.0
 
         # Deterministic minimal jitter (0.01s) — worst case for the C-1 bug.
         patch_connection_random(1)
@@ -3219,8 +3221,8 @@ class TestWakeupOutsideSelect:
             conn._dispatch_ready_events(set())
 
         assert isinstance(client.state_machine, Connected)
-        assert conn._ping_outstanding is True
-        assert conn._last_send == pytest.approx(1003.33)
+        assert conn._timers.ping_outstanding is True
+        assert conn._timers.last_send == pytest.approx(1003.33)
 
         # Immediately after sending the ping, the next poll timeout must
         # be ~read_timeout/2 - jitter (~3.325s), NOT jitter (0.01s).
@@ -3230,7 +3232,7 @@ class TestWakeupOutsideSelect:
 
         # A Watch arriving while ping_outstanding=True proves the server is
         # alive: the ping wait restarts from it, still ~read_timeout/2.
-        conn._last_recv = 1003.83
+        conn._timers.last_recv = 1003.83
         with _patch_connection_monotonic(1003.83):
             conn._packet_router.process_packet(
                 WatchPacket(zxid=1, type=3, state=3, path="/w")
@@ -3247,7 +3249,7 @@ class TestWakeupOutsideSelect:
                 ConnectionHandler,
                 "_read_socket",
                 side_effect=lambda: (
-                    setattr(conn, "_last_recv", 1003.83),
+                    setattr(conn._timers, "last_recv", 1003.83),
                     conn._packet_router.process_packet(
                         PingResponse(zxid=2, err=0)
                     ),
@@ -3256,7 +3258,7 @@ class TestWakeupOutsideSelect:
                 conn._dispatch_ready_events({"zk_socket"})
 
         assert isinstance(client.state_machine, Connected)
-        assert conn._ping_outstanding is False
+        assert conn._timers.ping_outstanding is False
 
     def test_sasl_drop_and_timeout_clears_pending_before_reconnect(
         self,
@@ -3317,8 +3319,8 @@ class TestWakeupOutsideSelect:
                 # Attempt 1: send Connect -> receive Connect -> SASL step 1
                 # -> SASL step 2 -> socket drops mid-SASL (xid=2 pending).
                 conn._emit_event(StartRequested())
-                conn._socket = Mock()
-                conn._socket.send.side_effect = lambda v: len(v)
+                conn._transport.socket = Mock()
+                conn._transport.socket.send.side_effect = lambda v: len(v)
                 conn._requests.reset_xid(0)
                 conn._emit_event(
                     ConnectAttemptStarted(host="127.0.0.1", port=2181)
@@ -3353,8 +3355,8 @@ class TestWakeupOutsideSelect:
                 assert len(conn._requests.pending) == 0
 
                 # Attempt 2: reconnect, complete full 2-step SASL + GetData.
-                conn._socket = Mock()
-                conn._socket.send.side_effect = lambda v: len(v)
+                conn._transport.socket = Mock()
+                conn._transport.socket.send.side_effect = lambda v: len(v)
                 conn._requests.reset_xid(0)
                 conn._emit_event(
                     ConnectAttemptStarted(host="127.0.0.1", port=2181)
@@ -3468,12 +3470,12 @@ class TestWakeupOutsideSelect:
         gconn = gclient._connection
         try:
             gconn.connection_closed.clear()
-            gconn._read_sock, gconn._write_sock = (
+            gconn._transport.read_sock, gconn._transport.write_sock = (
                 gclient.handler.create_socket_pair()
             )
-            gconn._read_sock.setblocking(False)
-            gconn._write_sock.setblocking(False)
-            gconn._selector = gclient.handler.create_selector()
+            gconn._transport.read_sock.setblocking(False)
+            gconn._transport.write_sock.setblocking(False)
+            gconn._transport.selector = gclient.handler.create_selector()
             gconn.connection_stopped.clear()
             gclient._state_machine.state = Handshaking(
                 host="127.0.0.1", port=2181
@@ -3483,7 +3485,7 @@ class TestWakeupOutsideSelect:
             s_a.setblocking(False)
             s_b.setblocking(False)
             try:
-                gconn._socket = s_a
+                gconn._transport.socket = s_a
                 gconn._setup_selector()
 
                 entered = gevent.event.Event()
@@ -3499,8 +3501,8 @@ class TestWakeupOutsideSelect:
                     )
                     try:
                         entered.set()
-                        assert gconn._selector is not None
-                        gconn._selector.select(0.1)
+                        assert gconn._transport.selector is not None
+                        gconn._transport.selector.select(0.1)
                     except BaseException as exc:
                         loop_errors.append(exc)
                     finally:
@@ -3517,13 +3519,13 @@ class TestWakeupOutsideSelect:
                 gclient.stop()
                 g.join(timeout=2.0)
                 assert loop_errors == []
-                assert gconn._socket is None
+                assert gconn._transport.socket is None
             finally:
                 s_a.close()
                 s_b.close()
         finally:
             gconn.connection_stopped.set()
-            gconn._connection_routine = None
+            gconn._loop.routine = None
             gconn.close()
 
     def test_write_ssl_want_read_gevent_write_and_deadline(self) -> None:
@@ -3545,12 +3547,12 @@ class TestWakeupOutsideSelect:
         ]
         mock_ssl.recv_into.side_effect = BlockingIOError()
         sel = _attach_fake_selector(conn, mock_ssl, ready=True)
-        conn._ssl_socket = mock_ssl
+        conn._transport.ssl_socket = mock_ssl
 
         # Step 1: SSL_ERROR_WANT_READ keeps selector on EVENT_READ (no spin).
         conn._write(b"0123456789", timeout=1.0)
         assert sel.get_key(mock_ssl).events == selectors.EVENT_READ
-        assert conn._write_want_read is True
+        assert conn._io.write_want_read is True
 
         # Step 2: readable triggers flush -> writes 5, hits WANT_WRITE ->
         # enables EVENT_READ | EVENT_WRITE.
@@ -3558,7 +3560,7 @@ class TestWakeupOutsideSelect:
         assert sel.get_key(mock_ssl).events == (
             selectors.EVENT_READ | selectors.EVENT_WRITE
         )
-        assert conn._write_want_read is False
+        assert conn._io.write_want_read is False
 
         # Step 3: writable drains final 5 bytes and restores EVENT_READ.
         conn._dispatch_ready_events({"zk_write"})
@@ -3571,7 +3573,7 @@ class TestWakeupOutsideSelect:
         mock_sock = Mock()
         mock_sock.send.side_effect = BlockingIOError()
         sel2 = _attach_fake_selector(conn, mock_sock, ready=True)
-        conn._ssl_socket = None
+        conn._transport.ssl_socket = None
         with patch(
             "kazoo.protocol.connection.time.monotonic", return_value=100.0
         ):
@@ -3627,8 +3629,8 @@ class TestWakeupOutsideSelect:
 
         mock_ssl = Mock()
         mock_ssl.write.side_effect = fail_send
-        conn._socket = mock_ssl
-        conn._ssl_socket = mock_ssl
+        conn._transport.socket = mock_ssl
+        conn._transport.ssl_socket = mock_ssl
         with pytest.raises(ConnectionDropped):
             conn._write(buf2, timeout=1.0)
         assert isinstance(captured_views[0], memoryview)
@@ -3651,15 +3653,15 @@ class TestWakeupOutsideSelect:
         sel = _attach_fake_selector(
             conn, mock_ssl, ready=True, read_sock=Mock()
         )
-        conn._ssl_socket = mock_ssl
-        conn._last_send = 100.0
-        conn._last_recv = 100.0
+        conn._transport.ssl_socket = mock_ssl
+        conn._timers.last_send = 100.0
+        conn._timers.last_recv = 100.0
 
         with patch(
             "kazoo.protocol.connection.time.monotonic", return_value=100.0
         ):
             assert conn._read_packet(timeout=1.0) is None
-            assert conn._read_want_write is True
+            assert conn._io.read_want_write is True
             assert conn._compute_poll_timeout(now=100.0) == pytest.approx(1.0)
         assert sel.get_key(mock_ssl).events == (
             selectors.EVENT_READ | selectors.EVENT_WRITE
@@ -3671,7 +3673,7 @@ class TestWakeupOutsideSelect:
             "kazoo.protocol.connection.time.monotonic", return_value=100.6
         ):
             conn._dispatch_ready_events({"zk_write"})
-            assert conn._read_want_write is True
+            assert conn._io.read_want_write is True
             assert conn._compute_poll_timeout(now=100.6) == pytest.approx(0.4)
 
         # Past deadline raises KazooTimeoutError and restores EVENT_READ.
@@ -3733,41 +3735,45 @@ class TestWakeupOutsideSelect:
         client = _make_mock_client()
         client._state_machine.state = Connected()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
-        conn._socket.send.side_effect = lambda mv: len(mv)
+        conn._transport.socket = Mock()
+        conn._transport.socket.send.side_effect = lambda mv: len(mv)
 
         # 1. Persistent _send_buf reused on normal sends, trimmed after
         # > _SEND_BATCH_MAX payload.
-        initial_buf = conn._send_buf
+        initial_buf = conn._io.send_buf
         conn._requests.enqueue(GetData("/a", None), Mock())
         conn._send_request(5.0)
-        assert conn._send_buf is initial_buf
-        assert len(conn._send_buf) == 0
+        assert conn._io.send_buf is initial_buf
+        assert len(conn._io.send_buf) == 0
 
         conn._requests.enqueue(
             SetData("/big", b"x" * (conn_mod._SEND_BATCH_MAX + 128), -1),
             Mock(),
         )
         conn._send_request(5.0)
-        assert conn._send_buf is not initial_buf
-        assert len(conn._send_buf) == 0
+        assert conn._io.send_buf is not initial_buf
+        assert len(conn._io.send_buf) == 0
 
         # 2. Hot-path _drain_wakeup stops after a short read (1 recv).
         mock_read_sock = Mock()
         mock_read_sock.recv.return_value = b"\0"
-        conn._read_sock = mock_read_sock
+        conn._transport.read_sock = mock_read_sock
         conn._drain_wakeup()
         assert mock_read_sock.recv.call_count == 1
 
         # 3. _select returns pre-allocated frozenset singletons.
-        conn._selector = Mock()
-        conn._selector.select.return_value = []
+        conn._transport.selector = Mock()
+        conn._transport.selector.select.return_value = []
         assert conn._select(0.0) is conn_mod._READY_EMPTY
-        conn._selector.select.return_value = [(Mock(data="zk_socket"), 1)]
+        conn._transport.selector.select.return_value = [
+            (Mock(data="zk_socket"), 1)
+        ]
         assert conn._select(0.0) is conn_mod._READY_ZK
-        conn._selector.select.return_value = [(Mock(data="wakeup"), 1)]
+        conn._transport.selector.select.return_value = [
+            (Mock(data="wakeup"), 1)
+        ]
         assert conn._select(0.0) is conn_mod._READY_WAKEUP
-        conn._selector.select.return_value = [
+        conn._transport.selector.select.return_value = [
             (Mock(data="zk_socket"), 1),
             (Mock(data="wakeup"), 1),
         ]
@@ -3784,14 +3790,14 @@ class TestWakeupOutsideSelect:
             )
             conn = client._connection
             read_timeout = session_timeout * 2.0 / 3.0
-            conn._read_timeout = read_timeout
-            conn._last_send = 100.0
-            conn._last_recv = 100.0
+            conn._timers.read_timeout = read_timeout
+            conn._timers.last_send = 100.0
+            conn._timers.last_recv = 100.0
             client._state_machine.state = Connected(
                 host="127.0.0.1",
                 port=2181,
             )
-            conn._ping_outstanding = True
+            conn._timers.ping_outstanding = True
             with _patch_connection_monotonic(100.0):
                 timeout = conn._compute_poll_timeout()
             assert timeout == pytest.approx(read_timeout / 4.0, rel=1e-3)
@@ -3842,7 +3848,7 @@ class TestWakeupOutsideSelect:
             client = KazooClient(hosts="127.0.0.1:2181")
             conn = client._connection
             client._state_machine.state = init_state
-            conn._phase_deadline = 100.0
+            conn._timers.phase_deadline = 100.0
             with _patch_connection_monotonic(200.0):
                 conn._dispatch_ready_events({"wakeup"})
             assert isinstance(client.state_machine, Connecting)
@@ -4076,7 +4082,7 @@ class TestWakeupOutsideSelect:
                 join_entered.set()
                 release_join.wait(timeout=2.0)
 
-        conn._connection_routine = SlowRoutine()
+        conn._loop.routine = SlowRoutine()
         errors: list[BaseException] = []
 
         def run_stop() -> None:
@@ -4094,7 +4100,7 @@ class TestWakeupOutsideSelect:
         t1.join(timeout=2.0)
         t2.join(timeout=2.0)
         assert errors == []
-        assert conn._connection_routine is None
+        assert conn._loop.routine is None
 
     def test_write_buffer_parity_across_handlers_with_unread_wakeup(
         self,
@@ -4126,20 +4132,20 @@ class TestWakeupOutsideSelect:
             try:
                 sock_a.setblocking(False)
                 sock_b.setblocking(False)
-                conn._read_sock, conn._write_sock = (
+                conn._transport.read_sock, conn._transport.write_sock = (
                     handler.create_socket_pair()
                 )
-                conn._read_sock.setblocking(False)
-                conn._write_sock.setblocking(False)
-                conn._selector = handler.create_selector()
-                conn._socket = sock_a
+                conn._transport.read_sock.setblocking(False)
+                conn._transport.write_sock.setblocking(False)
+                conn._transport.selector = handler.create_selector()
+                conn._transport.socket = sock_a
                 conn._setup_selector()
                 assert conn.wake() is True
 
                 # Queue buffered bytes without blocking -> arms EVENT_WRITE
                 # alongside EVENT_READ while leaving wakeup registered.
-                conn._write_buf.extend(b"hello")
-                conn._write_offset = 0
+                conn._io.write_buf.extend(b"hello")
+                conn._io.write_offset = 0
                 conn._sync_zk_interest()
                 assert conn._wakeup_registered is True
 
@@ -4152,7 +4158,7 @@ class TestWakeupOutsideSelect:
 
                 assert conn._has_pending_write is False
                 assert sock_b.recv(16) == b"hello"
-                assert conn._selector.get_key(sock_a).events == (
+                assert conn._transport.selector.get_key(sock_a).events == (
                     selectors.EVENT_READ
                 )
                 assert conn._wakeup_registered is True
@@ -4163,12 +4169,12 @@ class TestWakeupOutsideSelect:
                 conn._close_socket()
                 conn._release_wakeup()
                 conn._close_selector()
-                if conn._write_sock is not None:
-                    conn._write_sock.close()
-                    conn._write_sock = None
-                if conn._read_sock is not None:
-                    conn._read_sock.close()
-                    conn._read_sock = None
+                if conn._transport.write_sock is not None:
+                    conn._transport.write_sock.close()
+                    conn._transport.write_sock = None
+                if conn._transport.read_sock is not None:
+                    conn._transport.read_sock.close()
+                    conn._transport.read_sock = None
                 sock_a.close()
                 sock_b.close()
 
@@ -4237,8 +4243,8 @@ class TestSendRequestAtomicityAndEncodeIsolation:
         client = _make_mock_client()
         conn = ConnectionHandler(client, KazooRetry())
         sent = bytearray()
-        conn._socket = Mock()
-        conn._socket.send.side_effect = lambda v: (
+        conn._transport.socket = Mock()
+        conn._transport.socket.send.side_effect = lambda v: (
             sent.extend(v),
             len(v),
         )[1]
@@ -4282,8 +4288,8 @@ class TestSendRequestAtomicityAndEncodeIsolation:
         client = _make_mock_client()
         conn = ConnectionHandler(client, KazooRetry())
         sent = bytearray()
-        conn._socket = Mock()
-        conn._socket.send.side_effect = lambda v: (
+        conn._transport.socket = Mock()
+        conn._transport.socket.send.side_effect = lambda v: (
             sent.extend(v),
             len(v),
         )[1]
@@ -4332,8 +4338,8 @@ class TestSendRequestAtomicityAndEncodeIsolation:
         client = _make_mock_client()
         conn = ConnectionHandler(client, KazooRetry())
         sent = bytearray()
-        conn._socket = Mock()
-        conn._socket.send.side_effect = lambda v: (
+        conn._transport.socket = Mock()
+        conn._transport.socket.send.side_effect = lambda v: (
             sent.extend(v),
             len(v),
         )[1]
@@ -4368,7 +4374,7 @@ class TestSendRequestAtomicityAndEncodeIsolation:
 
         client = _make_mock_client()
         conn = ConnectionHandler(client, KazooRetry())
-        conn._socket = Mock()
+        conn._transport.socket = Mock()
         conn._requests.reset_xid(0)
 
         bad, async_obj = SetACL("/bad", [object()], -1), Mock()  # type: ignore[list-item]
@@ -4376,7 +4382,7 @@ class TestSendRequestAtomicityAndEncodeIsolation:
 
         conn._send_request(10.0)
 
-        conn._socket.send.assert_not_called()
+        conn._transport.socket.send.assert_not_called()
         assert len(conn._requests.pending) == 0
         assert len(conn._requests.auth_pending) == 0
         assert conn._requests.xid == 0
@@ -4486,12 +4492,12 @@ class TestSendRequestAtomicityAndEncodeIsolation:
         client._state_machine.state = Connected(
             host="127.0.0.1", port=2181, session_id=1, read_only=True
         )
-        conn._socket = Mock()
-        conn._socket.send.side_effect = lambda view: len(view)
-        conn._read_timeout = 10.0
-        conn._last_send = 1.0
-        conn._last_recv = 1.0
-        conn._ro_mode = _FakePinger()  # type: ignore[assignment]
+        conn._transport.socket = Mock()
+        conn._transport.socket.send.side_effect = lambda view: len(view)
+        conn._timers.read_timeout = 10.0
+        conn._timers.last_send = 1.0
+        conn._timers.last_recv = 1.0
+        conn._loop.ro_mode = _FakePinger()  # type: ignore[assignment]
 
         with (
             patch.object(
@@ -4506,8 +4512,8 @@ class TestSendRequestAtomicityAndEncodeIsolation:
             conn._poll_step()
 
         assert probe_lock_held == [False]
-        assert conn._rw_server == ("rw.example", "10.0.0.2", 2181)
-        assert conn._probe_rw_pending is False
+        assert conn._loop.rw_server == ("rw.example", "10.0.0.2", 2181)
+        assert conn._loop.probe_rw_pending is False
 
     def test_safe_close_stops_connection_before_handler(self) -> None:
         """_safe_close stops connection before handler, even on timeout."""
@@ -4571,9 +4577,9 @@ class TestSendRequestAtomicityAndEncodeIsolation:
             session_id=1,
         )
         client._state_machine.state = closing_state
-        conn._read_timeout = 10.0
-        conn._last_send = 100.0
-        conn._last_recv = 100.0
+        conn._timers.read_timeout = 10.0
+        conn._timers.last_send = 100.0
+        conn._timers.last_recv = 100.0
         conn._requests.pending.append((Close(), None, 1))
 
         # Past heartbeat deadline (~105s) but before read timeout (110s):
@@ -4582,11 +4588,11 @@ class TestSendRequestAtomicityAndEncodeIsolation:
         assert timeout == pytest.approx(4.0)
 
         # Without _last_recv set, falls back to _read_timeout.
-        conn._last_recv = 0.0
+        conn._timers.last_recv = 0.0
         assert conn._compute_poll_timeout(
             state=closing_state, now=106.0
         ) == pytest.approx(10.0)
-        conn._last_recv = 100.0
+        conn._timers.last_recv = 100.0
 
         # _check_session_health past deadline does not send a heartbeat ping.
         pings: list[float] = []
@@ -4595,7 +4601,7 @@ class TestSendRequestAtomicityAndEncodeIsolation:
         ):
             conn._check_session_health(now=106.0, state=closing_state)
             assert pings == []
-            assert conn._ping_outstanding is False
+            assert conn._timers.ping_outstanding is False
 
             # Once read_timeout elapses (110.0), _check_session_health raises
             # KazooTimeoutError even when pending/auth_pending/ping are empty
@@ -4687,8 +4693,8 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         mock_ssl = Mock()
         mock_ssl.pending.return_value = 0
         mock_ssl.recv_into.side_effect = exc
-        conn._socket = mock_ssl
-        conn._ssl_socket = mock_ssl
+        conn._transport.socket = mock_ssl
+        conn._transport.ssl_socket = mock_ssl
 
         with pytest.raises(type(exc)) as raised:
             conn._read_packet(timeout=1.0)
@@ -4723,8 +4729,8 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         conn = ConnectionHandler(client, KazooRetry())
         mock_ssl = Mock()
         mock_ssl.write.side_effect = exc1
-        conn._socket = mock_ssl
-        conn._ssl_socket = mock_ssl
+        conn._transport.socket = mock_ssl
+        conn._transport.ssl_socket = mock_ssl
 
         with pytest.raises(
             ConnectionDropped, match="socket connection error"
@@ -4737,7 +4743,7 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         mock_ssl2 = Mock()
         mock_ssl2.write.side_effect = [BlockingIOError(), exc2]
         _attach_fake_selector(conn, mock_ssl2, ready=True)
-        conn._ssl_socket = mock_ssl2
+        conn._transport.ssl_socket = mock_ssl2
 
         conn._write(b"payload", timeout=1.0)
         assert conn._has_pending_write is True
@@ -4754,7 +4760,7 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         # Fast-path bytes_sent == 0 -> ConnectionDropped
         mock_sock = Mock()
         mock_sock.send.return_value = 0
-        conn._socket = mock_sock
+        conn._transport.socket = mock_sock
         with pytest.raises(
             ConnectionDropped, match="socket connection broken"
         ):
@@ -4809,7 +4815,7 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         ):
             conn._write(b"abcdefgh", timeout=1.0)
             conn._write(b"ijklmnop", timeout=5.0)
-        assert conn._write_deadline == pytest.approx(51.0)
+        assert conn._io.write_deadline == pytest.approx(51.0)
         conn._flush_write_buf()
         assert b"".join(sent_chunks) == b"abcdefghijklmnop"
         assert conn._has_pending_write is False
@@ -4828,8 +4834,8 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         ):
             conn._write(b"x" * (chunk_size + 16), timeout=2.0)
         conn._flush_write_buf()
-        assert conn._write_offset == 0
-        assert len(conn._write_buf) == 16
+        assert conn._io.write_offset == 0
+        assert len(conn._io.write_buf) == 16
 
         # Backpressure pauses _send_request at or above _SEND_BATCH_MAX
         conn._write(b"y" * chunk_size, timeout=2.0)
@@ -4844,10 +4850,10 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         conn._requests.enqueue(Close(), None)
         conn._send_request(10.0)
         assert len(conn._requests.queue) == 0
-        assert len(conn._write_buf) > chunk_size + 16
+        assert len(conn._io.write_buf) > chunk_size + 16
         conn._close_socket()
-        assert conn._write_batch_remaining == 0
-        assert conn._write_timeout == 0.0
+        assert conn._io.write_batch_remaining == 0
+        assert conn._io.write_timeout == 0.0
 
     def test_write_deadline_refreshes_on_progress_and_times_out_on_trickle(
         self,
@@ -4869,7 +4875,7 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
             side_effect=lambda: now,
         ):
             conn._write(b"a" * 100, timeout=2.0)
-            assert conn._write_deadline == pytest.approx(102.0)
+            assert conn._io.write_deadline == pytest.approx(102.0)
 
             for _ in range(5):
                 # Append next 100 bytes before flushing so buffer stays filled
@@ -4881,12 +4887,12 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
                 assert conn._has_pending_write is True
 
             assert now == pytest.approx(105.0)
-            assert conn._write_deadline == pytest.approx(107.0)
+            assert conn._io.write_deadline == pytest.approx(107.0)
 
         conn._close_socket()
-        assert conn._write_deadline is None
-        assert conn._write_batch_remaining == 0
-        assert conn._write_timeout == 0.0
+        assert conn._io.write_deadline is None
+        assert conn._io.write_batch_remaining == 0
+        assert conn._io.write_timeout == 0.0
 
         # 1-byte trickling batch must still time out at original deadline
         now = 200.0
@@ -4898,12 +4904,12 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
             side_effect=lambda: now,
         ):
             conn._write(b"z" * 100, timeout=1.0)
-            assert conn._write_deadline == pytest.approx(201.0)
+            assert conn._io.write_deadline == pytest.approx(201.0)
             # Trickle 1 byte at t=200.5 -> watermark still 99, same deadline
             now = 200.5
             trickle_sock.send.side_effect = [1, BlockingIOError()]
             conn._flush_write_buf()
-            assert conn._write_deadline == pytest.approx(201.0)
+            assert conn._io.write_deadline == pytest.approx(201.0)
             conn._check_io_deadlines(now=now)
 
             # At t=201.0 -> initial 100-byte batch still not drained -> timeout
@@ -4945,7 +4951,7 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         client._state_machine.state = state
         conn = ConnectionHandler(client, KazooRetry())
         events: list[Any] = []
-        conn._phase_deadline = 250.0
+        conn._timers.phase_deadline = 250.0
 
         with patch.object(
             ConnectionHandler, "_emit_event", side_effect=events.append
@@ -4972,12 +4978,12 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         events: list[Any] = []
         pings: list[float] = []
 
-        conn._read_timeout = 10.0
-        conn._heartbeat_jitter = 0.2
-        conn._last_send = 100.0
-        conn._last_recv = 100.0
-        conn._ping_outstanding = True
-        conn._ping_sent_at = 100.0
+        conn._timers.read_timeout = 10.0
+        conn._timers.heartbeat_jitter = 0.2
+        conn._timers.last_send = 100.0
+        conn._timers.last_recv = 100.0
+        conn._timers.ping_outstanding = True
+        conn._timers.ping_sent_at = 100.0
         # Ping deadline = 100.0 + 10.0 / 2.0 - 0.2 = 104.8
 
         with (
@@ -5007,8 +5013,8 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
 
             # Wakeup readiness past ping deadline also enforces ping drop.
             events.clear()
-            conn._read_sock = Mock()
-            conn._read_sock.recv.side_effect = [
+            conn._transport.read_sock = Mock()
+            conn._transport.read_sock.recv.side_effect = [
                 b"\0",
                 BlockingIOError(),
             ]
@@ -5041,7 +5047,7 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         conn = ConnectionHandler(client, KazooRetry())
         sock = Mock()
         sel = _attach_fake_selector(conn, sock, ready=True)
-        conn._read_want_write = True
+        conn._io.read_want_write = True
         conn._sync_zk_interest()
         assert sel.get_key(sock).events == (
             selectors.EVENT_READ | selectors.EVENT_WRITE
@@ -5063,12 +5069,12 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         sock.recv_into.side_effect = want_write
         with _patch_connection_monotonic(10.0):
             conn._dispatch_ready_events({"zk_write"})
-        assert conn._read_want_write is True
+        assert conn._io.read_want_write is True
         assert modify_calls == 0
 
         # 2. Early exit when read transitions Connected -> Inactive
         client._state_machine.state = Connected(host="127.0.0.1", port=2181)
-        conn._read_want_write = True
+        conn._io.read_want_write = True
         conn._sync_zk_interest()
         sock.send.side_effect = BlockingIOError()
         conn._write(b"pending", timeout=1.0)
@@ -5079,7 +5085,7 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
             flush_called = True
 
         def fake_read_to_inactive() -> None:
-            conn._read_want_write = False
+            conn._io.read_want_write = False
             client._state_machine.state = Inactive()
 
         with (
@@ -5099,10 +5105,10 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         from kazoo.protocol.statemachine import Suspended
 
         client._state_machine.state = Connected(host="127.0.0.1", port=2181)
-        conn._read_want_write = True
+        conn._io.read_want_write = True
 
         def fake_read_to_suspended() -> None:
-            conn._read_want_write = False
+            conn._io.read_want_write = False
             client._state_machine.state = Suspended()
 
         with (
@@ -5137,25 +5143,25 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         ssl_sock.write.side_effect = [3, want_read, 5]
         ssl_sock.recv_into.side_effect = BlockingIOError()
         sel = _attach_fake_selector(conn, ssl_sock, ready=True)
-        conn._ssl_socket = ssl_sock
+        conn._transport.ssl_socket = ssl_sock
 
         with _patch_connection_monotonic(20.0):
             conn._write(b"12345678", timeout=2.0)
             assert conn._has_pending_write is True
-            assert conn._write_want_read is False
+            assert conn._io.write_want_read is False
             assert sel.get_key(ssl_sock).events == (
                 selectors.EVENT_READ | selectors.EVENT_WRITE
             )
 
             # Slow-path flush hits SSL_ERROR_WANT_READ -> drops EVENT_WRITE
             conn._flush_write_buf()
-            assert conn._write_want_read is True
+            assert conn._io.write_want_read is True
             assert conn._has_pending_write is True
             assert sel.get_key(ssl_sock).events == selectors.EVENT_READ
 
             # Read readiness triggers flush of remaining 5 bytes
             conn._dispatch_ready_events({"zk_socket"})
-            assert conn._write_want_read is False
+            assert conn._io.write_want_read is False
             assert conn._has_pending_write is False
         conn._close_socket()
 
@@ -5171,9 +5177,9 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         sock = Mock()
         sock.send.side_effect = BlockingIOError()
         _attach_fake_selector(conn, sock, ready=False)
-        conn._last_send = 100.0
-        conn._last_recv = 100.0
-        conn._heartbeat_jitter = 0.25
+        conn._timers.last_send = 100.0
+        conn._timers.last_recv = 100.0
+        conn._timers.heartbeat_jitter = 0.25
 
         # Fill write buffer to capacity so _has_write_capacity is False
         with _patch_connection_monotonic(100.0):
@@ -5227,8 +5233,8 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         conn = ConnectionHandler(client, KazooRetry())
         sock = Mock()
         sel = Mock()
-        conn._socket = sock
-        conn._selector = sel
+        conn._transport.socket = sock
+        conn._transport.selector = sel
 
         # Initial registration uses register()
         conn._sync_zk_interest()
@@ -5238,7 +5244,7 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         sel.modify.assert_not_called()
 
         # Subsequent interest change uses modify() directly without register()
-        conn._read_want_write = True
+        conn._io.read_want_write = True
         conn._sync_zk_interest()
         sel.modify.assert_called_once_with(
             sock,
@@ -5248,7 +5254,7 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         assert sel.register.call_count == 1
 
         # Changing back to EVENT_READ also uses modify() directly
-        conn._read_want_write = False
+        conn._io.read_want_write = False
         conn._sync_zk_interest()
         assert sel.modify.call_count == 2
         assert sel.register.call_count == 1
@@ -5274,17 +5280,17 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
 
         pinger = Mock()
         pinger.probe_next.side_effect = probe_while_closing
-        conn._ro_mode = pinger
-        conn._probe_rw_pending = True
+        conn._loop.ro_mode = pinger
+        conn._loop.probe_rw_pending = True
 
         # Must not raise RWServerAvailable or set _rw_server
         conn._maybe_probe_rw()
-        assert conn._rw_server is None
+        assert conn._loop.rw_server is None
         pinger.probe_next.assert_called_once()
 
         # _close_socket clears _ro_mode
         conn._close_socket()
-        assert conn._ro_mode is None
+        assert conn._loop.ro_mode is None
 
     def test_tls_write_caps_and_pins_chunk_across_want_write_and_appends(
         self,
@@ -5313,14 +5319,14 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
 
         ssl_sock = Mock()
         ssl_sock.write.side_effect = fake_ssl_write
-        conn._socket = ssl_sock
-        conn._ssl_socket = ssl_sock
+        conn._transport.socket = ssl_sock
+        conn._transport.ssl_socket = ssl_sock
 
         # 20 KiB initial payload: first 16 KiB gets SSLWantWriteError and pins
         # chunk length to 16 KiB.
         first_msg = b"A" * _SSL_WRITE_CHUNK + b"B" * 4096
         conn._write(first_msg, timeout=5.0)
-        assert conn._ssl_write_chunk == _SSL_WRITE_CHUNK
+        assert conn._io.ssl_write_chunk == _SSL_WRITE_CHUNK
         assert len(seen_chunks) == 1
         assert len(seen_chunks[0]) == _SSL_WRITE_CHUNK
 
@@ -5328,7 +5334,7 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         # retry slice length.
         second_msg = b"C" * 10000
         conn._write(second_msg, timeout=5.0)
-        assert conn._ssl_write_chunk == _SSL_WRITE_CHUNK
+        assert conn._io.ssl_write_chunk == _SSL_WRITE_CHUNK
 
         # Flush: call 2 succeeds with exact pinned 16 KiB; call 3 attempts the
         # remaining 14096 bytes (< 16 KiB) and gets WANT_WRITE, pinning 14096.
@@ -5336,7 +5342,7 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         assert len(seen_chunks[1]) == _SSL_WRITE_CHUNK
         assert seen_chunks[1] == seen_chunks[0]
         assert len(seen_chunks[2]) == 4096 + 10000
-        assert conn._ssl_write_chunk == 4096 + 10000
+        assert conn._io.ssl_write_chunk == 4096 + 10000
 
         # Append one more chunk; retry must still pass exact 14096 bytes,
         # then drain the trailing 2000 bytes in a fresh chunk.
@@ -5346,8 +5352,8 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         assert len(seen_chunks[3]) == 4096 + 10000
         assert seen_chunks[3] == seen_chunks[2]
         assert len(seen_chunks[4]) == 2000
-        assert conn._has_pending_write is False
-        assert conn._ssl_write_chunk == 0
+        assert conn._io.has_pending_write is False
+        assert conn._io.ssl_write_chunk == 0
         assert bytes(sent_stream) == first_msg + second_msg + third_msg
 
     def test_poll_step_burst_yield_deadlines_flush_and_state_refresh(
@@ -5369,7 +5375,7 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
             return len(data)
 
         sock.send.side_effect = fake_send
-        conn._socket = sock
+        conn._transport.socket = sock
 
         # Feed two ping frames so frame_ready is True.
         ping_body = reply_header_struct.pack(ReservedXID.PING, 1, 0)
@@ -5377,24 +5383,24 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         conn._frame_decoder._feed(ping_wire * 2)
 
         # 1. On yield, pending outbound write is opportunistically flushed.
-        conn._write_buf = bytearray(b"pending-out")
-        conn._write_offset = 0
-        conn._write_batch_remaining = len(conn._write_buf)
-        conn._write_timeout = 5.0
-        conn._write_deadline = 200.0
-        conn._replies_since_select = conn._REPLIES_PER_YIELD - 1
+        conn._io.write_buf = bytearray(b"pending-out")
+        conn._io.write_offset = 0
+        conn._io.write_batch_remaining = len(conn._io.write_buf)
+        conn._io.write_timeout = 5.0
+        conn._io.write_deadline = 200.0
+        conn._io.replies_since_select = conn._REPLIES_PER_YIELD - 1
         with _patch_connection_monotonic([100.0] * 6):
             conn._poll_step()
         assert bytes(sent) == b"pending-out"
-        assert conn._has_pending_write is False
+        assert conn._io.has_pending_write is False
 
         # 2. On yield, an expired write_deadline raises KazooTimeoutError
         # instead of starving until frame_ready clears.
         conn._frame_decoder._feed(ping_wire)
-        conn._write_buf = bytearray(b"stalled")
-        conn._write_offset = 0
-        conn._write_deadline = 100.0
-        conn._replies_since_select = conn._REPLIES_PER_YIELD - 1
+        conn._io.write_buf = bytearray(b"stalled")
+        conn._io.write_offset = 0
+        conn._io.write_deadline = 100.0
+        conn._io.replies_since_select = conn._REPLIES_PER_YIELD - 1
         with (
             _patch_connection_monotonic([100.0, 100.0]),
             pytest.raises(KazooTimeoutError, match="socket time-out"),
@@ -5403,10 +5409,10 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
 
         # 3. If _yield_control() transitions state to Inactive (e.g. sibling
         # greenlet called stop()), _poll_step() exits cleanly without reading.
-        conn._write_buf.clear()
-        conn._write_deadline = None
+        conn._io.write_buf.clear()
+        conn._io.write_deadline = None
         conn._frame_decoder._feed(ping_wire)
-        conn._replies_since_select = conn._REPLIES_PER_YIELD - 1
+        conn._io.replies_since_select = conn._REPLIES_PER_YIELD - 1
 
         def stop_during_yield() -> None:
             client._state_machine.state = Inactive()
@@ -5491,11 +5497,11 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
             host="127.0.0.1", port=2181, session_id=1, read_only=True
         )
         conn = ConnectionHandler(client, KazooRetry())
-        conn._read_timeout = 2.0
-        conn._heartbeat_jitter = 0.2
-        conn._ping_outstanding = True
-        conn._ping_sent_at = 100.0
-        conn._last_recv = 100.0
+        conn._timers.read_timeout = 2.0
+        conn._timers.heartbeat_jitter = 0.2
+        conn._timers.ping_outstanding = True
+        conn._timers.ping_sent_at = 100.0
+        conn._timers.last_recv = 100.0
         # ping_deadline = 100.0 + 1.0 - 0.2 = 100.8; at now=100.2 remaining is
         # 0.6s -> max_timeout passed to probe_next should be 0.3s.
         seen_max: list[float | None] = []
@@ -5503,8 +5509,8 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         mock_pinger.probe_next.side_effect = lambda *, max_timeout=None: (
             seen_max.append(max_timeout) or None
         )
-        conn._ro_mode = mock_pinger
-        conn._probe_rw_pending = True
+        conn._loop.ro_mode = mock_pinger
+        conn._loop.probe_rw_pending = True
         with _patch_connection_monotonic([100.2]):
             conn._maybe_probe_rw()
         assert seen_max == [pytest.approx(0.3)]
@@ -5514,8 +5520,8 @@ class TestTransportSSLErrorsAndWriteBufferEdgeCases:
         # last_recv=100.0 -> recv_deadline=102.0 (rem 0.4 at now=101.6);
         # ping_sent_at=101.6 -> ping_deadline=102.4 (rem 0.8) -> cap is 0.2s.
         seen_max.clear()
-        conn._ping_sent_at = 101.6
-        conn._probe_rw_pending = True
+        conn._timers.ping_sent_at = 101.6
+        conn._loop.probe_rw_pending = True
         with _patch_connection_monotonic([101.6]):
             conn._maybe_probe_rw()
         assert seen_max == [pytest.approx(0.2)]

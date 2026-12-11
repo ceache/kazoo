@@ -1398,10 +1398,10 @@ class TestClientStateMachineDriver:
         s_wk_a, s_wk_b = socket.socketpair()
         try:
             s_wk_a.setblocking(False)
-            conn._selector = client.handler.create_selector()
-            conn._socket = s_zk_a
-            conn._read_sock = s_wk_a
-            conn._write_sock = s_wk_b
+            conn._transport.selector = client.handler.create_selector()
+            conn._transport.socket = s_zk_a
+            conn._transport.read_sock = s_wk_a
+            conn._transport.write_sock = s_wk_b
             conn._setup_selector()
 
             client.send_event(StartRequested())
@@ -1438,10 +1438,10 @@ class TestClientStateMachineDriver:
                     return 64
 
             fake_ssl = FakeSSLSocket()
-            conn._selector = client.handler.create_selector()
-            conn._socket = fake_ssl  # type: ignore[assignment]
-            conn._ssl_socket = fake_ssl  # type: ignore[assignment]
-            conn._read_sock = s_wk_a
+            conn._transport.selector = client.handler.create_selector()
+            conn._transport.socket = fake_ssl  # type: ignore[assignment]
+            conn._transport.ssl_socket = fake_ssl  # type: ignore[assignment]
+            conn._transport.read_sock = s_wk_a
             conn._setup_selector()
 
             # Even with nothing written to s_zk_b, pending() > 0 makes
@@ -1458,6 +1458,10 @@ class TestClientStateMachineDriver:
     def test_read_socket_auth_xid_resolves_pending_add_auth_promise_success(
         self,
     ) -> None:
+        from unittest.mock import patch
+
+        from kazoo.protocol.connection import ConnectionHandler
+
         client = KazooClient()
         client._state_machine.state = Connected(host="127.0.0.1", port=2181)
         conn = client._connection
@@ -1466,11 +1470,12 @@ class TestClientStateMachineDriver:
             Auth(0, "digest", "u:p"), async_result, ReservedXID.AUTH
         )
 
-        conn._read_packet = (  # type: ignore[method-assign]
-            lambda timeout=None, **kw: AuthResponse(zxid=10, err=0)
-        )
-
-        conn._read_socket()
+        with patch.object(
+            ConnectionHandler,
+            "_read_packet",
+            return_value=AuthResponse(zxid=10, err=0),
+        ):
+            conn._read_socket()
         assert len(client._request_manager.auth_pending) == 0
         assert async_result.successful() is True
         assert async_result.get() is True
@@ -1478,6 +1483,10 @@ class TestClientStateMachineDriver:
     def test_read_socket_auth_xid_resolves_pending_add_auth_promise_failure(
         self,
     ) -> None:
+        from unittest.mock import patch
+
+        from kazoo.protocol.connection import ConnectionHandler
+
         client = KazooClient()
         client._state_machine.state = Authenticating(
             stage=AuthStage.INITIAL_AUTH, host="127.0.0.1", port=2181
@@ -1489,11 +1498,14 @@ class TestClientStateMachineDriver:
         )
 
         # err=-115 (AuthFailed)
-        conn._read_packet = (  # type: ignore[method-assign]
-            lambda timeout=None, **kw: AuthResponse(zxid=10, err=-115)
-        )
-
-        with pytest.raises(AuthFailedError) as exc_info:
+        with (
+            patch.object(
+                ConnectionHandler,
+                "_read_packet",
+                return_value=AuthResponse(zxid=10, err=-115),
+            ),
+            pytest.raises(AuthFailedError) as exc_info,
+        ):
             conn._read_socket()
         assert len(client._request_manager.auth_pending) == 0
         assert async_result.successful() is False
@@ -1511,6 +1523,10 @@ class TestClientStateMachineDriver:
     def test_sasl_connection_dropped_retries_next_host(
         self,
     ) -> None:
+        from unittest.mock import patch
+
+        from kazoo.protocol.connection import ConnectionHandler
+
         client = KazooClient(
             sasl_options={
                 "mechanism": "PLAIN",
@@ -1518,22 +1534,20 @@ class TestClientStateMachineDriver:
                 "password": "p",
             }
         )
-        client._connection._start_sasl = (  # type: ignore[method-assign]
-            lambda host: None
-        )
         client._state_machine.state = Handshaking(
             host="127.0.0.1", port=2181, num_hosts=1, has_sasl=True
         )
-        client.send_event(
-            ConnectResponseReceived(
-                connect_result=Connect(0, 0, 10000, 1, b"pwd", False)
+        with patch.object(ConnectionHandler, "_start_sasl"):
+            client.send_event(
+                ConnectResponseReceived(
+                    connect_result=Connect(0, 0, 10000, 1, b"pwd", False)
+                )
             )
-        )
-        assert isinstance(client.state_machine, Authenticating)
-        assert client.state_machine.stage == AuthStage.SASL
-        client.send_event(
-            ConnectionLostEvent(reason="Connection reset by peer")
-        )
+            assert isinstance(client.state_machine, Authenticating)
+            assert client.state_machine.stage == AuthStage.SASL
+            client.send_event(
+                ConnectionLostEvent(reason="Connection reset by peer")
+            )
         assert isinstance(client.state_machine, Connecting)
         assert client.state_machine.is_connecting_allowed is True
         assert client.state_machine.is_terminal is False
@@ -1544,7 +1558,7 @@ class TestClientStateMachineDriver:
         client = KazooClient(hosts="127.0.0.1:2181")
         mock_sock = MagicMock()
         mock_sock.send.side_effect = lambda v: len(v)
-        client._connection._socket = mock_sock
+        client._connection._transport.socket = mock_sock
         seen: list[KazooState] = []
         client.add_listener(lambda s: seen.append(s))
 
@@ -1566,7 +1580,7 @@ class TestClientStateMachineDriver:
         # Reconnect attempt starts, socket connects -> Handshaking with
         # kazoo_state=SUSPENDED
         client.send_event(ConnectAttemptStarted(host="127.0.0.1", port=2181))
-        client._connection._socket = mock_sock
+        client._connection._transport.socket = mock_sock
         client.send_event(
             SocketConnected(host="127.0.0.1", port=2181, session_id=42)
         )
@@ -1596,7 +1610,7 @@ class TestClientStateMachineDriver:
         client = KazooClient(hosts="127.0.0.1:2181")
         mock_sock = MagicMock()
         mock_sock.send.side_effect = lambda v: len(v)
-        client._connection._socket = mock_sock
+        client._connection._transport.socket = mock_sock
         seen: list[KazooState] = []
         client.add_listener(lambda s: seen.append(s))
         client._state_machine.state = Handshaking(
@@ -1616,7 +1630,7 @@ class TestClientStateMachineDriver:
         # Reconnect starts SASL negotiation -> Authenticating(SASL)
         # with kazoo_state=SUSPENDED
         client.send_event(ConnectAttemptStarted(host="127.0.0.1", port=2181))
-        client._connection._socket = mock_sock
+        client._connection._transport.socket = mock_sock
         client.send_event(
             SocketConnected(host="127.0.0.1", port=2181, session_id=42)
         )
@@ -1718,7 +1732,7 @@ class TestClientStateMachineDriver:
         client = KazooClient()
         conn = client._connection
         mock_retry = MagicMock()
-        conn._current_retry = mock_retry
+        conn._loop.current_retry = mock_retry
         assert client.state_machine.is_connected is False
 
         client._state_machine.state = Handshaking(
@@ -1758,17 +1772,17 @@ class TestClientStateMachineDriver:
         conn.execute_effect(
             ConfigureTimeouts(read_timeout=8.0, connect_timeout=4.0)
         )
-        assert conn._read_timeout == 8.0
-        assert conn._connect_timeout == 4.0
+        assert conn._timers.read_timeout == 8.0
+        assert conn._timers.connect_timeout == 4.0
 
     def test_execute_effect_configure_ro_mode(self) -> None:
         client = KazooClient()
         conn = client._connection
-        assert bool(conn._ro_mode) is False
+        assert bool(conn._loop.ro_mode) is False
         conn.execute_effect(ConfigureReadOnlyMode(read_only=True))
-        assert bool(conn._ro_mode) is True
+        assert bool(conn._loop.ro_mode) is True
         conn.execute_effect(ConfigureReadOnlyMode(read_only=False))
-        assert bool(conn._ro_mode) is False
+        assert bool(conn._loop.ro_mode) is False
 
 
 class TestFrameDecoderAndRequestManager:
