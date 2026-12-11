@@ -26,8 +26,8 @@ from kazoo.protocol.paths import join as kazoo_join
 from kazoo.protocol.states import EventType, KazooState, ZnodeStat
 
 if TYPE_CHECKING:
-    from kazoo.client import KazooClient, WatchFunc
-    from kazoo.interfaces import IAsyncResult, Threadlike
+    from kazoo.client import KazooClient
+    from kazoo.interfaces import IAsyncResult, Threadlike, WatchFunc
     from kazoo.protocol.states import WatchedEvent
 
 logger = logging.getLogger(__name__)

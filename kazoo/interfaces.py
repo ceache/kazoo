@@ -1,17 +1,16 @@
 """Kazoo Interfaces
 
-.. versionchanged:: 1.4
-
-    The classes in this module used to be interface declarations based on
-    `zope.interface.Interface`. They were converted to normal classes and
-    now serve as documentation only.
+Structural :class:`typing.Protocol` definitions for Kazoo's async result
+contract (:class:`IAsyncResult`) and internal handler/socket protocols.
 
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+
+from kazoo.protocol.states import KazooState, WatchedEvent
 
 if TYPE_CHECKING:
     import queue
@@ -21,6 +20,12 @@ if TYPE_CHECKING:
 
 # public API
 
+# Signature for functions called by add_listener
+ListenerFunc = Callable[[KazooState], bool | None]
+
+# Signatures for get, get_children and exists watches
+WatchFunc = Callable[[WatchedEvent], Any]
+
 
 class HasFileNo(Protocol):
     """Protocol for objects that support a fileno method."""
@@ -29,6 +34,22 @@ class HasFileNo(Protocol):
 
 
 FdLike = int | HasFileNo
+
+
+T_contra = TypeVar("T_contra", contravariant=True)
+
+
+class ICompletion(Protocol[T_contra]):
+    """Minimal completion handle resolved or failed by protocol decoding."""
+
+    def set(self, value: T_contra, /) -> None: ...
+    def set_exception(self, exception: Exception, /) -> None: ...
+
+
+class HasUnchroot(Protocol):
+    """Protocol for stripping a chroot prefix from ZooKeeper paths."""
+
+    def unchroot(self, path: str) -> str: ...
 
 
 class Socket(HasFileNo, Protocol):
