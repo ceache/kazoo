@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import shutil
 import socket
 import ssl
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
 
 from kazoo.handlers import utils
 from kazoo.handlers.utils import create_tcp_connection
+from kazoo.protocol.tls import TLSConfig, build_ssl_context
 from kazoo.tests.unit._helpers import patch_module_time
 
 try:
@@ -16,6 +23,50 @@ try:
     EVENTLET_HANDLER_AVAILABLE = True
 except ImportError:
     EVENTLET_HANDLER_AVAILABLE = False
+
+
+@pytest.fixture(scope="module")
+def loopback_tls_certs(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path]:
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl CLI not available")
+    cert_dir = tmp_path_factory.mktemp("loopback_tls")
+    cfg_path = cert_dir / "openssl.cnf"
+    cert_path = cert_dir / "cert.pem"
+    key_path = cert_dir / "key.pem"
+    cfg_path.write_text(
+        "[req]\n"
+        "distinguished_name = dn\n"
+        "x509_extensions = v3_ext\n"
+        "prompt = no\n"
+        "[dn]\n"
+        "CN = localhost\n"
+        "[v3_ext]\n"
+        "subjectAltName = DNS:localhost, IP:127.0.0.1\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(cert_path),
+            "-days",
+            "1",
+            "-config",
+            str(cfg_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert_path, key_path
 
 
 class TestCreateTCPConnection:
@@ -32,23 +83,23 @@ class TestCreateTCPConnection:
                     assert timeout >= 0, "socket timeout must be nonnegative"
 
     def test_ssl_server_hostname(self) -> None:
+        ctx = build_ssl_context(TLSConfig(use_ssl=True, verify_certs=False))
         raw_sock = Mock()
         wrapped = Mock()
         with (
             patch.object(socket, "create_connection", return_value=raw_sock),
             patch.object(utils, "_set_default_tcpsock_options"),
             patch.object(
-                ssl.SSLContext, "wrap_socket", return_value=wrapped
+                ctx, "wrap_socket", return_value=wrapped
             ) as wrap_socket,
         ):
             sock = create_tcp_connection(
                 socket,
                 ("127.0.0.1", 2181),
                 timeout=1.5,
-                hostname="fakehostname",
-                use_ssl=True,
+                ssl_context=ctx,
+                server_hostname="fakehostname",
             )
-
             assert sock is wrapped
             wrap_socket.assert_called_once_with(
                 raw_sock,
@@ -60,185 +111,120 @@ class TestCreateTCPConnection:
             assert wrapped.settimeout.call_args_list[1].args[0] == 1.5
             wrapped.do_handshake.assert_called_once_with()
 
-    def test_ssl_server_check_hostname(self) -> None:
+    def test_ssl_uses_module_create_connection(self) -> None:
+        fake_module = Mock()
+        fake_module.timeout = socket.timeout
         raw_sock = Mock()
+        fake_module.create_connection.return_value = raw_sock
+        ctx = Mock()
         wrapped = Mock()
+        ctx.wrap_socket.return_value = wrapped
+
         with (
-            patch.object(socket, "create_connection", return_value=raw_sock),
-            patch.object(utils, "_set_default_tcpsock_options"),
-            patch.object(
-                ssl.SSLContext,
-                "wrap_socket",
-                autospec=True,
-                return_value=wrapped,
-            ) as wrap_socket,
+            patch_module_time(utils, monotonic=[10.0, 10.25]),
+            patch.object(utils, "_set_default_tcpsock_options") as set_opts,
         ):
-            create_tcp_connection(
-                socket,
-                ("127.0.0.1", 2181),
+            sock = create_tcp_connection(
+                fake_module,
+                ("zk.example", 2181),
                 timeout=1.5,
-                hostname="fakehostname",
-                use_ssl=True,
-                check_hostname=True,
+                ssl_context=ctx,
+                server_hostname="zk.example",
             )
 
-            for call_args in wrap_socket.call_args_list:
-                ssl_context = call_args[0][0]
-                assert ssl_context.check_hostname
+        assert sock is wrapped
+        fake_module.create_connection.assert_called_once_with(
+            ("zk.example", 2181), 1.5
+        )
+        ctx.wrap_socket.assert_called_once_with(
+            raw_sock,
+            server_hostname="zk.example",
+            do_handshake_on_connect=False,
+        )
+        assert wrapped.settimeout.call_args_list == [
+            ((pytest.approx(1.25),), {}),
+            ((1.5,), {}),
+        ]
+        wrapped.do_handshake.assert_called_once_with()
+        set_opts.assert_called_once_with(fake_module, wrapped)
 
-    def test_ssl_server_check_hostname_config_validation(self) -> None:
-        with pytest.raises(ValueError, match="verify_certs"):
-            create_tcp_connection(
-                socket,
-                ("127.0.0.1", 2181),
-                timeout=1.5,
-                hostname="fakehostname",
-                use_ssl=True,
-                verify_certs=False,
-                check_hostname=True,
-            )
-
-    def test_ssl_orphan_keyfile_rejected(self) -> None:
-        with pytest.raises(ValueError, match="certfile"):
-            create_tcp_connection(
-                socket,
-                ("127.0.0.1", 2181),
-                timeout=1.5,
-                use_ssl=True,
-                keyfile="/path/to/key.pem",
-            )
-
-    def test_ssl_private_ca_does_not_load_default_certs(self) -> None:
+    def test_ssl_closes_raw_socket_when_wrap_socket_fails(self) -> None:
+        fake_module = Mock()
+        fake_module.timeout = socket.timeout
         raw_sock = Mock()
-        wrapped = Mock()
-        with (
-            patch.object(socket, "create_connection", return_value=raw_sock),
-            patch.object(utils, "_set_default_tcpsock_options"),
-            patch.object(
-                ssl.SSLContext, "load_default_certs"
-            ) as load_default_certs,
-            patch.object(
-                ssl.SSLContext, "load_verify_locations"
-            ) as load_verify_locations,
-            patch.object(ssl.SSLContext, "wrap_socket", return_value=wrapped),
-        ):
+        fake_module.create_connection.return_value = raw_sock
+        ctx = Mock()
+        ctx.wrap_socket.side_effect = ssl.SSLError("wrap failed")
+
+        with pytest.raises(ssl.SSLError, match="wrap failed"):
             create_tcp_connection(
-                socket,
+                fake_module,
                 ("127.0.0.1", 2181),
                 timeout=1.5,
-                use_ssl=True,
-                ca="/path/to/ca.pem",
-            )
-            load_default_certs.assert_not_called()
-            load_verify_locations.assert_called_once_with("/path/to/ca.pem")
-
-    def test_ssl_verify_certs_false_does_not_load_default_certs(self) -> None:
-        raw_sock = Mock()
-        wrapped = Mock()
-        with (
-            patch.object(socket, "create_connection", return_value=raw_sock),
-            patch.object(utils, "_set_default_tcpsock_options"),
-            patch.object(
-                ssl.SSLContext, "load_default_certs"
-            ) as load_default_certs,
-            patch.object(ssl.SSLContext, "wrap_socket", return_value=wrapped),
-        ):
-            create_tcp_connection(
-                socket,
-                ("127.0.0.1", 2181),
-                timeout=1.5,
-                use_ssl=True,
-                verify_certs=False,
-            )
-            load_default_certs.assert_not_called()
-
-    def test_ssl_combined_pem_certfile_without_keyfile(self) -> None:
-        raw_sock = Mock()
-        wrapped = Mock()
-        with (
-            patch.object(socket, "create_connection", return_value=raw_sock),
-            patch.object(utils, "_set_default_tcpsock_options"),
-            patch.object(ssl.SSLContext, "load_cert_chain") as load_cert_chain,
-            patch.object(ssl.SSLContext, "wrap_socket", return_value=wrapped),
-        ):
-            create_tcp_connection(
-                socket,
-                ("127.0.0.1", 2181),
-                timeout=1.5,
-                use_ssl=True,
-                certfile="/path/to/combined.pem",
-                keyfile_password="secret",
-            )
-            load_cert_chain.assert_called_once_with(
-                certfile="/path/to/combined.pem",
-                keyfile=None,
-                password="secret",
+                ssl_context=ctx,
+                server_hostname="zk.example",
             )
 
-    def test_ssl_custom_options_ored_without_clobbering_defaults(self) -> None:
-        raw_sock = Mock()
-        wrapped = Mock()
-        captured_contexts: list[ssl.SSLContext] = []
-
-        def fake_wrap(
-            self_ctx: ssl.SSLContext, *args: object, **kwargs: object
-        ) -> Mock:
-            captured_contexts.append(self_ctx)
-            return wrapped
-
-        with (
-            patch.object(socket, "create_connection", return_value=raw_sock),
-            patch.object(utils, "_set_default_tcpsock_options"),
-            patch.object(
-                ssl.SSLContext,
-                "wrap_socket",
-                autospec=True,
-                side_effect=fake_wrap,
-            ),
-        ):
-            create_tcp_connection(
-                socket,
-                ("127.0.0.1", 2181),
-                timeout=1.5,
-                use_ssl=True,
-                options=ssl.OP_NO_TLSv1,
-            )
-
-        assert len(captured_contexts) == 1
-        default_opts = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).options
-        opts = captured_contexts[0].options
-        assert opts & ssl.OP_NO_TLSv1
-        assert (opts & default_opts) == default_opts
-
-    def test_ssl_closes_socket_on_wrap_or_handshake_failure(self) -> None:
-        raw_sock = Mock()
-        with (
-            patch.object(socket, "create_connection", return_value=raw_sock),
-            patch.object(
-                ssl.SSLContext,
-                "wrap_socket",
-                side_effect=ssl.SSLError("wrap failed"),
-            ),
-        ):
-            with pytest.raises(ssl.SSLError, match="wrap failed"):
-                create_tcp_connection(
-                    socket, ("127.0.0.1", 2181), timeout=1.5, use_ssl=True
-                )
         raw_sock.close.assert_called_once_with()
 
-        raw_sock2 = Mock()
-        wrapped2 = Mock()
-        wrapped2.do_handshake.side_effect = ssl.SSLError("handshake failed")
-        with (
-            patch.object(socket, "create_connection", return_value=raw_sock2),
-            patch.object(utils, "_set_default_tcpsock_options"),
-            patch.object(ssl.SSLContext, "wrap_socket", return_value=wrapped2),
-        ):
-            with pytest.raises(ssl.SSLError, match="handshake failed"):
+    def test_ssl_closes_raw_socket_when_connect_exhausts_timeout(self) -> None:
+        fake_module = Mock()
+        fake_module.timeout = socket.timeout
+        raw_sock = Mock()
+        fake_module.create_connection.return_value = raw_sock
+        ctx = Mock()
+
+        with patch_module_time(utils, monotonic=[10.0, 11.0]):
+            with pytest.raises(socket.timeout, match="timed out"):
                 create_tcp_connection(
-                    socket, ("127.0.0.1", 2181), timeout=1.5, use_ssl=True
+                    fake_module,
+                    ("127.0.0.1", 2181),
+                    timeout=0.5,
+                    ssl_context=ctx,
+                    server_hostname="zk.example",
                 )
-        wrapped2.close.assert_called_once_with()
+
+        ctx.wrap_socket.assert_not_called()
+        raw_sock.close.assert_called_once_with()
+
+    def test_ssl_closes_wrapped_socket_when_handshake_or_settimeout_fails(
+        self,
+    ) -> None:
+        for exc_cls in (ssl.SSLError, OSError, KeyboardInterrupt):
+            fake_module = Mock()
+            fake_module.timeout = socket.timeout
+            raw_sock = Mock()
+            fake_module.create_connection.return_value = raw_sock
+            ctx = Mock()
+            wrapped = Mock()
+            wrapped.do_handshake.side_effect = exc_cls("handshake boom")
+            ctx.wrap_socket.return_value = wrapped
+
+            with (
+                patch.object(utils, "_set_default_tcpsock_options"),
+                pytest.raises(exc_cls, match="handshake boom"),
+            ):
+                create_tcp_connection(
+                    fake_module,
+                    ("127.0.0.1", 2181),
+                    timeout=1.5,
+                    ssl_context=ctx,
+                    server_hostname="zk.example",
+                )
+
+            wrapped.close.assert_called_once_with()
+
+        # Also verify socket is closed if setting TCP_NODELAY fails.
+        fake_module2 = Mock()
+        fake_module2.timeout = socket.timeout
+        plain_sock = Mock()
+        plain_sock.setsockopt.side_effect = OSError("setsockopt failed")
+        fake_module2.create_connection.return_value = plain_sock
+        with pytest.raises(OSError, match="setsockopt failed"):
+            create_tcp_connection(
+                fake_module2, ("127.0.0.1", 2181), timeout=1.5
+            )
+        plain_sock.close.assert_called_once_with()
 
     def test_timeout_arg_eventlet(self) -> None:
         if not EVENTLET_HANDLER_AVAILABLE:
@@ -268,3 +254,91 @@ class TestCreateTCPConnection:
         # indicator to create a non-blocking socket.
         with pytest.raises(socket.timeout, match="timed out"):
             create_tcp_connection(socket, ("127.0.0.1", 2181), timeout=0)
+
+    @pytest.mark.parametrize("kind", ["threading", "gevent", "eventlet"])
+    def test_real_loopback_tls_handshake(
+        self,
+        kind: str,
+        loopback_tls_certs: tuple[Path, Path],
+    ) -> None:
+        if kind == "threading":
+            from kazoo.handlers.threading import SequentialThreadingHandler
+
+            handler: Any = SequentialThreadingHandler()
+        elif kind == "gevent":
+            if sys.platform == "win32":
+                pytest.skip("gevent handler tests do not run on windows")
+            pytest.importorskip("gevent")
+            from kazoo.handlers.gevent import SequentialGeventHandler
+
+            handler = SequentialGeventHandler()
+        elif kind == "eventlet":
+            if sys.platform == "win32":
+                pytest.skip("eventlet handler tests do not run on windows")
+            pytest.importorskip("eventlet")
+            from kazoo.handlers.eventlet import SequentialEventletHandler
+
+            handler = SequentialEventletHandler()
+        else:  # pragma: nocover
+            raise ValueError(f"Unknown handler kind: {kind}")
+
+        cert_path, key_path = loopback_tls_certs
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(
+            certfile=str(cert_path), keyfile=str(key_path)
+        )
+
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(5.0)
+        port = listener.getsockname()[1]
+
+        server_errors: list[BaseException] = []
+
+        def serve_once() -> None:
+            try:
+                conn, _addr = listener.accept()
+                with conn:
+                    conn.settimeout(5.0)
+                    with server_ctx.wrap_socket(
+                        conn, server_side=True
+                    ) as tls_conn:
+                        data = tls_conn.recv(4)
+                        if data == b"ping":
+                            tls_conn.sendall(b"pong")
+            except BaseException as exc:
+                server_errors.append(exc)
+            finally:
+                listener.close()
+
+        server_thread = threading.Thread(target=serve_once, daemon=True)
+        server_thread.start()
+        try:
+            client_ctx = build_ssl_context(
+                TLSConfig(
+                    use_ssl=True,
+                    ca=str(cert_path),
+                    verify_certs=True,
+                    check_hostname=True,
+                ),
+                ssl_context_cls=handler.ssl_context_cls,
+            )
+
+            client_sock = handler.create_connection(
+                ("127.0.0.1", port),
+                timeout=5.0,
+                ssl_context=client_ctx,
+                server_hostname="localhost",
+            )
+            try:
+                client_sock.sendall(b"ping")
+                assert client_sock.recv(4) == b"pong"
+            finally:
+                client_sock.close()
+        finally:
+            listener.close()
+            server_thread.join(timeout=5.0)
+
+        assert server_errors == []
