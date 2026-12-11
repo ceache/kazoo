@@ -633,6 +633,8 @@ class KazooClient:
 
         if chroot:
             new_chroot = normpath(chroot)
+            if new_chroot == "/":
+                new_chroot = ""
         else:
             new_chroot = ""
 
@@ -1069,14 +1071,18 @@ class KazooClient:
 
     def unchroot(self, path: str) -> str:
         """Strip the chroot if applicable from the path."""
-        if not self.chroot:
+        chroot = self.chroot.rstrip("/")
+        if not chroot:
             return path
-        if self.chroot == path:
+        if path == chroot:
             return "/"
-        if path.startswith(self.chroot):
-            return path[len(self.chroot) :]
-        else:
-            return path
+        if (
+            len(path) > len(chroot)
+            and path.startswith(chroot)
+            and path[len(chroot)] == "/"
+        ):
+            return path[len(chroot) :]
+        return path
 
     def sync_async(self, path: str) -> IAsyncResult:
         """Asynchronous sync.
