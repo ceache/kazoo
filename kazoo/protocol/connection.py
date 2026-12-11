@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -321,6 +322,161 @@ class RWPinger:
         return rw_host
 
 
+@dataclass(slots=True)
+class _SessionTimers:
+    """Session, handshake/auth phase, and heartbeat timing state."""
+
+    last_send: float = 0.0
+    last_recv: float = 0.0
+    read_timeout: float = 10.0
+    connect_timeout: float = 10.0
+    phase_deadline: float | None = None
+    heartbeat_jitter: float = 0.0
+    ping_outstanding: bool = False
+    ping_sent_at: float = 0.0
+
+    def reset_for_close(self) -> None:
+        self.phase_deadline = None
+        self.heartbeat_jitter = 0.0
+        self.ping_outstanding = False
+        self.ping_sent_at = 0.0
+
+    def configure(
+        self, read_timeout: float, connect_timeout: float, now: float
+    ) -> None:
+        self.read_timeout = read_timeout
+        self.connect_timeout = connect_timeout
+        self.roll_heartbeat_jitter()
+        self.last_send = now
+        self.last_recv = now
+
+    def on_session_established(self) -> None:
+        self.phase_deadline = None
+        self.ping_outstanding = False
+        self.ping_sent_at = 0.0
+
+    def roll_heartbeat_jitter(self) -> float:
+        """Roll a fresh heartbeat jitter capped to ``read_timeout / 4``."""
+        # Cap jitter to read_timeout / 4 so read_timeout / 2 - jitter stays
+        # strictly positive even for short session timeouts (<= 1.2s).
+        self.heartbeat_jitter = min(
+            random.randint(1, 40) / 100.0, self.read_timeout / 4.0
+        )
+        return self.heartbeat_jitter
+
+    def _effective_jitter(self) -> float:
+        jitter = self.heartbeat_jitter
+        if jitter <= 0.0:
+            return self.roll_heartbeat_jitter()
+        cap = self.read_timeout / 4.0
+        return cap if jitter > cap else jitter
+
+    def heartbeat_deadline(self) -> tuple[float, float]:
+        """Return ``(deadline, jitter)`` for the current activity."""
+        jitter = self._effective_jitter()
+        ref_time = (
+            min(self.last_send, self.last_recv)
+            if self.last_recv > 0.0
+            else self.last_send
+        )
+        return ref_time + self.read_timeout / 2.0 - jitter, jitter
+
+    def ping_deadline(self, jitter: float) -> float:
+        """Return when an outstanding ping counts as lost.
+
+        Anchored on the ping itself or the latest receive: bytes still
+        arriving, such as a large reply queued ahead of the ping reply, prove
+        the server alive. Later sends do not: they only fill the local socket
+        buffer.
+        """
+        ref_time = max(self.ping_sent_at, self.last_recv)
+        return ref_time + self.read_timeout / 2.0 - jitter
+
+    def on_ping_received(self) -> None:
+        self.ping_outstanding = False
+        self.ping_sent_at = 0.0
+
+
+@dataclass(slots=True)
+class _IOState:
+    """Outbound write buffers, TLS want-read/write flags, and burst state."""
+
+    send_buf: bytearray = field(default_factory=bytearray)
+    write_buf: bytearray = field(default_factory=bytearray)
+    write_offset: int = 0
+    write_deadline: float | None = None
+    write_batch_remaining: int = 0
+    write_timeout: float = 0.0
+    write_want_read: bool = False
+    ssl_write_chunk: int = 0
+    read_want_write: bool = False
+    read_write_deadline: float | None = None
+    replies_since_select: int = 0
+
+    @property
+    def pending_write_bytes(self) -> int:
+        return len(self.write_buf) - self.write_offset
+
+    @property
+    def has_pending_write(self) -> bool:
+        return self.write_offset < len(self.write_buf)
+
+    @property
+    def has_write_capacity(self) -> bool:
+        return self.pending_write_bytes < _SEND_BATCH_MAX
+
+    def reset_for_close(self) -> None:
+        self.write_buf = bytearray()
+        self.write_offset = 0
+        self.write_deadline = None
+        self.write_batch_remaining = 0
+        self.write_timeout = 0.0
+        self.write_want_read = False
+        self.ssl_write_chunk = 0
+        self.read_want_write = False
+        self.read_write_deadline = None
+        self.replies_since_select = 0
+
+    def release(self) -> None:
+        self.send_buf = bytearray()
+        self.reset_for_close()
+
+
+@dataclass(slots=True)
+class _TransportState:
+    """Active TCP/TLS socket, wakeup pipe, and persistent selector state."""
+
+    socket: Socket | None = None
+    ssl_socket: ssl.SSLSocket | None = None
+    selector: selectors.BaseSelector | None = None
+    read_sock: Socket | None = None
+    write_sock: Socket | None = None
+    wakeup_signaled: bool = False
+    zk_interest: int = 0
+    _write_fn_sock: Socket | None = None
+    _write_fn: Callable[[Any], int] | None = None
+
+
+@dataclass(slots=True)
+class _LoopState:
+    """Connection-loop lifecycle, host discovery, RO probe, and SASL state."""
+
+    host_ports: list[tuple[str, str, int]] = field(default_factory=list)
+    rw_server: tuple[str, str, int] | None = None
+    ro_mode: RWPinger | None = None
+    probe_rw_pending: bool = False
+    routine: Threadlike | None = None
+    sasl_exchange: SASLExchange | None = None
+    current_retry: KazooRetry | None = None
+
+    def clear_ro_mode(self) -> None:
+        self.ro_mode = None
+        self.probe_rw_pending = False
+
+    def reset_for_close(self) -> None:
+        self.clear_ro_mode()
+
+
 class ConnectionHandler:
     """Zookeeper connection handler"""
 
@@ -331,49 +487,17 @@ class ConnectionHandler:
         "logger",
         "connection_closed",
         "connection_stopped",
-        "_read_sock",
-        "_write_sock",
-        "_wakeup_signaled",
-        "_socket",
-        "_ssl_socket",
-        "_selector",
-        "_zk_interest",
-        "_write_fn_sock",
-        "_write_fn",
+        "sasl_config",
         "_state_machine",
         "_requests",
         "_watchers",
         "_packet_router",
         "_frame_decoder",
-        "_send_buf",
-        "_write_buf",
-        "_write_offset",
-        "_write_deadline",
-        "_write_batch_remaining",
-        "_write_timeout",
-        "_write_want_read",
-        "_ssl_write_chunk",
-        "_read_want_write",
-        "_read_write_deadline",
-        "_replies_since_select",
         "_yield_control",
-        "_host_ports",
-        "_rw_server",
-        "_ro_mode",
-        "_probe_rw_pending",
-        "_connection_routine",
-        "_last_send",
-        "_last_recv",
-        "_read_timeout",
-        "_connect_timeout",
-        "_phase_deadline",
-        "_heartbeat_jitter",
-        "_ping_outstanding",
-        "_ping_sent_at",
-        "sasl_config",
-        "_sasl_exchange",
-        "_current_retry",
-        "__dict__",
+        "_transport",
+        "_timers",
+        "_io",
+        "_loop",
     )
 
     _REPLIES_PER_YIELD = 64
@@ -398,19 +522,11 @@ class ConnectionHandler:
         self.connection_stopped = client.handler.event_object()
         self.connection_stopped.set()
 
-        self._read_sock: Socket | None = None
-        self._write_sock: Socket | None = None
-        self._wakeup_signaled: bool = False
-
-        self._socket: Socket | None = None
-        self._ssl_socket: ssl.SSLSocket | None = None
-        self._selector: selectors.BaseSelector | None = None
-        self._zk_interest: int = 0
-        self._write_fn_sock: Socket | None = None
-        self._write_fn: Callable[[Any], int] | None = None
         self._state_machine: StateMachineDriver = client._state_machine
+        self._transport = _TransportState()
         self._requests: RequestManager = client._request_manager
         self._watchers: WatcherManager = client._watcher_manager
+        self._timers = _SessionTimers()
         self._packet_router = PacketRouter(
             requests=self._requests,
             watchers=self._watchers,
@@ -421,54 +537,26 @@ class ConnectionHandler:
             dispatch_watch=lambda cb: self.client.handler.dispatch_callback(
                 cb
             ),
-            on_ping=self._on_ping_received,
+            on_ping=self._timers.on_ping_received,
             logger=self.logger,
         )
         self._frame_decoder = FrameDecoder(
             max_buffer=max_buffer,
             pop_pending=self._requests.pop_pending,
         )
-        self._send_buf = bytearray()
-        self._write_buf = bytearray()
-        self._write_offset: int = 0
-        self._write_deadline: float | None = None
-        self._write_batch_remaining: int = 0
-        self._write_timeout: float = 0.0
-        self._write_want_read: bool = False
-        self._ssl_write_chunk: int = 0
-        self._read_want_write: bool = False
-        self._read_write_deadline: float | None = None
-        self._replies_since_select: int = 0
+        self._io = _IOState()
+        self._loop = _LoopState()
         self._yield_control = client.handler.yield_control
-
-        self._host_ports: list[tuple[str, str, int]] = []
-        self._rw_server: tuple[str, str, int] | None = None
-        self._ro_mode: RWPinger | None = None
-        self._probe_rw_pending: bool = False
-
-        self._connection_routine: Threadlike | None = None
-        self._last_send: float = 0.0
-        self._last_recv: float = 0.0
-        self._read_timeout: float = 10.0
-        self._connect_timeout: float = 10.0
-        self._phase_deadline: float | None = None
-        self._heartbeat_jitter: float = 0.0
-        self._ping_outstanding: bool = False
-        self._ping_sent_at: float = 0.0
-
         self.sasl_config: SASLConfig | None = sasl_config
-        self._sasl_exchange: SASLExchange | None = None
-
-        self._current_retry: KazooRetry | None = None
 
     @property
     def has_active_routine(self) -> bool:
         """Return True if a connection loop routine handle is present."""
-        return self._connection_routine is not None
+        return self._loop.routine is not None
 
     def peer_address(self) -> tuple[str, int] | None:
         """Return ``(host, port)`` of the active transport socket, if any."""
-        sock = self._socket
+        sock = self._transport.socket
         if sock is None:
             return None
         try:
@@ -492,10 +580,11 @@ class ConnectionHandler:
     @property
     def _wakeup_registered(self) -> bool:
         """Return True if the wakeup socket is registered on the selector."""
-        if self._selector is None or self._read_sock is None:
+        transport = self._transport
+        if transport.selector is None or transport.read_sock is None:
             return False
         try:
-            self._selector.get_key(self._read_sock)
+            transport.selector.get_key(transport.read_sock)
             return True
         except (KeyError, ValueError):
             return False
@@ -516,19 +605,20 @@ class ConnectionHandler:
 
     def _setup_selector(self) -> None:
         """Register active sockets on the persistent selector."""
-        self._zk_interest = 0
+        self._transport.zk_interest = 0
         self._sync_zk_interest()
         self._update_io_interest(selectors.EVENT_READ, "wakeup")
 
     def _close_selector(self) -> None:
         """Close the persistent selector if active."""
-        if self._selector is not None:
+        transport = self._transport
+        if transport.selector is not None:
             try:
-                self._selector.close()
+                transport.selector.close()
             except Exception:
                 pass
-            self._selector = None
-        self._zk_interest = 0
+            transport.selector = None
+        transport.zk_interest = 0
 
     def _is_on_loop_routine(self) -> bool:
         """Return True if safe to mutate socket, selector, and decoder."""
@@ -550,33 +640,21 @@ class ConnectionHandler:
         returned so the caller can fail them outside ``_dispatch_lock``.
         """
         self._update_io_interest(0, "zk_socket")
-        self._zk_interest = 0
-        self._write_fn_sock = None
-        self._write_fn = None
-        if self._socket is not None:
+        transport = self._transport
+        transport.zk_interest = 0
+        transport._write_fn_sock = None
+        transport._write_fn = None
+        if transport.socket is not None:
             try:
-                self._socket.close()
+                transport.socket.close()
             except Exception:
                 pass
-            self._socket = None
-        self._ssl_socket = None
+            transport.socket = None
+        transport.ssl_socket = None
         self._dispose_sasl()
-        self._write_buf = bytearray()
-        self._write_offset = 0
-        self._write_deadline = None
-        self._write_batch_remaining = 0
-        self._write_timeout = 0.0
-        self._write_want_read = False
-        self._ssl_write_chunk = 0
-        self._read_want_write = False
-        self._read_write_deadline = None
-        self._replies_since_select = 0
-        self._phase_deadline = None
-        self._heartbeat_jitter = 0.0
-        self._ping_outstanding = False
-        self._ping_sent_at = 0.0
-        self._ro_mode = None
-        self._probe_rw_pending = False
+        self._io.reset_for_close()
+        self._timers.reset_for_close()
+        self._loop.reset_for_close()
         self._frame_decoder.reset()
         objs = self._requests.drain_in_flight()
         if fail_inline:
@@ -610,8 +688,9 @@ class ConnectionHandler:
         Called exclusively from the connection routine (and in stop() only
         after the connection routine has exited).
         """
-        sock = self._read_sock if target == "wakeup" else self._socket
-        sel = self._selector
+        transport = self._transport
+        sock = transport.read_sock if target == "wakeup" else transport.socket
+        sel = transport.selector
         if sock is None or sel is None:
             return
         if interest_mask:
@@ -633,29 +712,32 @@ class ConnectionHandler:
 
     def _sync_zk_interest(self) -> None:
         """Sync ``zk_socket`` selector interest with read/write needs."""
-        if self._socket is None or self._selector is None:
-            self._zk_interest = 0
+        transport = self._transport
+        if transport.socket is None or transport.selector is None:
+            transport.zk_interest = 0
             return
+        io = self._io
         need_write = (
-            self._has_pending_write and not self._write_want_read
-        ) or self._read_want_write
+            io.has_pending_write and not io.write_want_read
+        ) or io.read_want_write
         desired = (
             selectors.EVENT_READ | selectors.EVENT_WRITE
             if need_write
             else selectors.EVENT_READ
         )
-        if desired != self._zk_interest:
+        if desired != transport.zk_interest:
             self._update_io_interest(
-                desired, "zk_socket", registered=bool(self._zk_interest)
+                desired, "zk_socket", registered=bool(transport.zk_interest)
             )
-            self._zk_interest = desired
+            transport.zk_interest = desired
 
     def _select(self, timeout: float) -> frozenset[str]:
         """Wait for ready events on the persistent selector."""
-        ssl_sock = self._ssl_socket
+        transport = self._transport
+        ssl_sock = transport.ssl_socket
         has_ssl_pending = ssl_sock is not None and ssl_sock.pending() > 0
-        assert self._selector is not None
-        events = self._selector.select(0.0 if has_ssl_pending else timeout)
+        assert transport.selector is not None
+        events = transport.selector.select(0.0 if has_ssl_pending else timeout)
 
         mask = 1 if has_ssl_pending else 0
         for key, ev_mask in events:
@@ -671,9 +753,9 @@ class ConnectionHandler:
 
     def _dispose_sasl(self) -> None:
         """Dispose of active SASL exchange if present."""
-        if self._sasl_exchange is not None:
-            self._sasl_exchange.dispose()
-            self._sasl_exchange = None
+        if self._loop.sasl_exchange is not None:
+            self._loop.sasl_exchange.dispose()
+            self._loop.sasl_exchange = None
 
     def _start_sasl(self, host: str) -> None:
         """Initialize the SASL exchange and send the initial token."""
@@ -681,14 +763,15 @@ class ConnectionHandler:
         if not self.sasl_config:
             self._emit_event(SASLCompleted())
             return
-        self._sasl_exchange = SASLExchange(self.sasl_config, host)
+        self._loop.sasl_exchange = SASLExchange(self.sasl_config, host)
         self._step_sasl(challenge=None)
 
     def _step_sasl(self, challenge: bytes | None) -> None:
         """Advance the SASL exchange by one step."""
-        if self._sasl_exchange is None:
+        exchange = self._loop.sasl_exchange
+        if exchange is None:
             return
-        token = self._sasl_exchange.next_token(challenge)
+        token = exchange.next_token(challenge)
         if token is None:
             self._dispose_sasl()
             self._emit_event(SASLCompleted())
@@ -696,24 +779,30 @@ class ConnectionHandler:
         req = SASL(token)
         xid = self._requests.next_xid()
         self._requests.record_pending(req, None, xid)
-        self._submit(req, self._connect_timeout, xid)
+        self._submit(req, self._timers.connect_timeout, xid)
 
     def execute_effect(self, effect: SideEffect) -> None:
         """Execute I/O and selector side effects from the state machine."""
         match effect:
             case StartSASLHandshake(host=host):
-                self._phase_deadline = time.monotonic() + self._connect_timeout
+                self._timers.phase_deadline = (
+                    time.monotonic() + self._timers.connect_timeout
+                )
                 self._start_sasl(host)
 
             case StepSASLHandshake(challenge=challenge):
-                self._phase_deadline = time.monotonic() + self._connect_timeout
+                self._timers.phase_deadline = (
+                    time.monotonic() + self._timers.connect_timeout
+                )
                 self._step_sasl(challenge)
 
             case SendAuthPacket(scheme=scheme, credential=credential):
-                self._phase_deadline = time.monotonic() + self._connect_timeout
+                self._timers.phase_deadline = (
+                    time.monotonic() + self._timers.connect_timeout
+                )
                 self._submit(
                     Auth(0, scheme, credential),
-                    self._connect_timeout,
+                    self._timers.connect_timeout,
                     ReservedXID.AUTH,
                 )
 
@@ -728,17 +817,16 @@ class ConnectionHandler:
                     self.wake()
 
             case SessionEstablished():
-                self._phase_deadline = None
-                self._ping_outstanding = False
-                if self._current_retry is not None:
-                    self._current_retry.reset()
+                self._timers.on_session_established()
+                if self._loop.current_retry is not None:
+                    self._loop.current_retry.reset()
                 if self._requests.queue:
                     self.wake()
 
             case ResetSessionData():
                 if self._is_on_loop_routine():
-                    if self._current_retry is not None:
-                        self._current_retry.reset()
+                    if self._loop.current_retry is not None:
+                        self._loop.current_retry.reset()
                 else:
                     self.wake()
 
@@ -746,26 +834,20 @@ class ConnectionHandler:
                 self.wake()
 
             case SendConnectPacket(connect=connect, timeout=timeout):
-                self._connect_timeout = timeout
-                self._phase_deadline = time.monotonic() + timeout
+                self._timers.connect_timeout = timeout
+                self._timers.phase_deadline = time.monotonic() + timeout
                 self._submit(connect, timeout)
 
             case ConfigureTimeouts(
                 read_timeout=r_timeout, connect_timeout=c_timeout
             ):
-                self._read_timeout = r_timeout
-                self._connect_timeout = c_timeout
-                self._roll_heartbeat_jitter()
-                now = time.monotonic()
-                self._last_send = now
-                self._last_recv = now
+                self._timers.configure(r_timeout, c_timeout, time.monotonic())
 
             case ConfigureReadOnlyMode(read_only=ro_enabled):
                 if ro_enabled:
-                    self._ro_mode = self._server_pinger()
+                    self._loop.ro_mode = self._server_pinger()
                 else:
-                    self._ro_mode = None
-                    self._probe_rw_pending = False
+                    self._loop.clear_ro_mode()
 
     def start(self) -> None:
         """Start the connection up"""
@@ -783,17 +865,18 @@ class ConnectionHandler:
                 finally:
                     write_sock.close()
                 raise
-            self._read_sock, self._write_sock = read_sock, write_sock
-            self._selector = selector
+            transport = self._transport
+            transport.read_sock, transport.write_sock = read_sock, write_sock
+            transport.selector = selector
             self.connection_closed.clear()
-        if self._connection_routine:
+        if self._loop.routine:
             raise Exception(
                 "Unable to start, connection routine already active."
             )
         self.connection_stopped.clear()
         self._emit_event(StartRequested())
         try:
-            self._connection_routine = self.handler.spawn(self.zk_loop)
+            self._loop.routine = self.handler.spawn(self.zk_loop)
         except BaseException:
             # No loop will run to undo StartRequested; do what its exit does.
             self._close_session_and_mark_stopped()
@@ -803,10 +886,10 @@ class ConnectionHandler:
         """Ensure the writer has stopped, wait to see if it does."""
         if not self.connection_stopped.wait(timeout):
             return False
-        routine = self._connection_routine
+        routine = self._loop.routine
         if routine is not None:
             routine.join()
-            self._connection_routine = None
+            self._loop.routine = None
         # client.stop() runs StopConnectionLoop on this thread. When the
         # routine had already returned, nothing consumed that wake-up.
         self._release_wakeup()
@@ -822,19 +905,10 @@ class ConnectionHandler:
         self.connection_closed.set()
         self._close_selector()
         self._frame_decoder.release()
-        self._send_buf = bytearray()
-        self._write_buf = bytearray()
-        self._write_offset = 0
-        self._write_deadline = None
-        self._write_batch_remaining = 0
-        self._write_timeout = 0.0
-        self._write_want_read = False
-        self._ssl_write_chunk = 0
-        self._read_want_write = False
-        self._read_write_deadline = None
-        self._replies_since_select = 0
-        ws, rs = self._write_sock, self._read_sock
-        self._write_sock = self._read_sock = None
+        self._io.release()
+        transport = self._transport
+        ws, rs = transport.write_sock, transport.read_sock
+        transport.write_sock = transport.read_sock = None
         try:
             if ws is not None:
                 ws.close()
@@ -869,10 +943,11 @@ class ConnectionHandler:
 
         Returns True if the byte was sent successfully, False otherwise.
         """
-        sock = self._write_sock
+        transport = self._transport
+        sock = transport.write_sock
         if sock is None:
             return False
-        self._wakeup_signaled = True
+        transport.wakeup_signaled = True
         try:
             sock.send(b"\0")
             return True
@@ -888,8 +963,9 @@ class ConnectionHandler:
         (``< 4096`` bytes) to avoid a second ``recv()`` + ``BlockingIOError``
         syscall on every wakeup. Pass ``drain_all=True`` during teardown.
         """
-        self._wakeup_signaled = False
-        sock = self._read_sock
+        transport = self._transport
+        transport.wakeup_signaled = False
+        sock = transport.read_sock
         if sock is None:
             return
         while True:
@@ -924,16 +1000,17 @@ class ConnectionHandler:
     def _server_pinger(self) -> RWPinger:
         """Return a server pinger that probes endpoints with backoff."""
         return RWPinger(
-            list(self._host_ports),
+            list(self._loop.host_ports),
             self._open_socket,
             timeout=min(self.client._session_timeout / 3000.0, 1.0),
             logger=self.logger,
         )
 
     def _clear_read_want_write(self) -> None:
-        if self._read_want_write or self._read_write_deadline is not None:
-            self._read_want_write = False
-            self._read_write_deadline = None
+        io = self._io
+        if io.read_want_write or io.read_write_deadline is not None:
+            io.read_want_write = False
+            io.read_write_deadline = None
             self._sync_zk_interest()
 
     def _read_packet(
@@ -950,10 +1027,12 @@ class ConnectionHandler:
         if packet is not None:
             return packet
 
-        sock = self._socket
+        transport = self._transport
+        sock = transport.socket
         if sock is None:
             raise ConnectionDropped("socket closed")
 
+        io = self._io
         while True:
             buf = self._frame_decoder.get_buffer()
             try:
@@ -966,15 +1045,17 @@ class ConnectionHandler:
                     return None
                 if e.errno == ssl.SSL_ERROR_WANT_WRITE:
                     now = time.monotonic()
-                    if self._read_write_deadline is None:
+                    if io.read_write_deadline is None:
                         eff = (
-                            self._read_timeout if timeout is None else timeout
+                            self._timers.read_timeout
+                            if timeout is None
+                            else timeout
                         )
-                        self._read_write_deadline = now + eff
-                    elif now >= self._read_write_deadline:
+                        io.read_write_deadline = now + eff
+                    elif now >= io.read_write_deadline:
                         self._clear_read_want_write()
                         raise KazooTimeoutError("socket time-out during read")
-                    self._read_want_write = True
+                    io.read_want_write = True
                     self._sync_zk_interest()
                     return None
                 raise
@@ -983,7 +1064,7 @@ class ConnectionHandler:
 
             if nbytes == 0:
                 raise ConnectionDropped("socket connection broken")
-            self._last_recv = time.monotonic()
+            self._timers.last_recv = time.monotonic()
             self._frame_decoder.buffer_updated(nbytes)
             packet = self._frame_decoder.pop_packet()
             if packet is not None:
@@ -1008,33 +1089,33 @@ class ConnectionHandler:
         self._write(encode_request(request, xid), timeout)
 
     def _get_write_fn(self) -> Callable[[Any], int]:
-        sock = self._socket
+        transport = self._transport
+        sock = transport.socket
         assert sock is not None
-        if self._write_fn_sock is sock and self._write_fn is not None:
-            return self._write_fn
+        if (
+            transport._write_fn_sock is sock
+            and transport._write_fn is not None
+        ):
+            return transport._write_fn
         # Use .write() on SSL sockets so non-blocking gevent.ssl.SSLSocket
         # re-raises SSLWantReadError/SSLWantWriteError instead of returning 0.
-        ssl_sock = self._ssl_socket
+        ssl_sock = transport.ssl_socket
         fn: Callable[[Any], int] = (
             ssl_sock.write
             if ssl_sock is not None and hasattr(ssl_sock, "write")
             else sock.send
         )
-        self._write_fn_sock = sock
-        self._write_fn = fn
+        transport._write_fn_sock = sock
+        transport._write_fn = fn
         return fn
 
     @property
-    def _pending_write_bytes(self) -> int:
-        return len(self._write_buf) - self._write_offset
-
-    @property
     def _has_pending_write(self) -> bool:
-        return self._write_offset < len(self._write_buf)
+        return self._io.has_pending_write
 
     @property
     def _has_write_capacity(self) -> bool:
-        return self._pending_write_bytes < _SEND_BATCH_MAX
+        return self._io.has_write_capacity
 
     def _write(
         self, msg: bytes | bytearray, timeout: float | None = None
@@ -1042,27 +1123,30 @@ class ConnectionHandler:
         """Enqueue outbound bytes and attempt a non-blocking flush.
 
         Attempts an optimistic direct non-blocking send when the outbound
-        buffer is empty. Any unsent tail is retained in ``_write_buf`` and
+        buffer is empty. Any unsent tail is retained in ``_io.write_buf`` and
         drained asynchronously by the persistent selector via ``EVENT_WRITE``
         (or ``EVENT_READ`` on ``SSL_ERROR_WANT_READ``), bounded by ``timeout``.
         """
-        if self._socket is None:
+        if self._transport.socket is None:
             raise ConnectionDropped("socket closed")
         if not msg:
             return
 
-        eff_timeout = self._connect_timeout if timeout is None else timeout
-        if self._has_pending_write:
-            self._write_buf.extend(msg)
-            if self._write_deadline is None:
-                self._write_batch_remaining = self._pending_write_bytes
-                self._write_timeout = eff_timeout
-                self._write_deadline = time.monotonic() + eff_timeout
+        io = self._io
+        eff_timeout = (
+            self._timers.connect_timeout if timeout is None else timeout
+        )
+        if io.has_pending_write:
+            io.write_buf.extend(msg)
+            if io.write_deadline is None:
+                io.write_batch_remaining = io.pending_write_bytes
+                io.write_timeout = eff_timeout
+                io.write_deadline = time.monotonic() + eff_timeout
             self._sync_zk_interest()
             return
 
         write_fn = self._get_write_fn()
-        is_tls = self._ssl_socket is not None
+        is_tls = self._transport.ssl_socket is not None
         msg_length = len(msg)
         sent = 0
         want_read = False
@@ -1073,7 +1157,7 @@ class ConnectionHandler:
             # without memoryview slicing overhead.
             bytes_sent = _write_nonblocking_chunk(write_fn, msg)
             if bytes_sent > 0:
-                self._last_send = time.monotonic()
+                self._timers.last_send = time.monotonic()
                 if bytes_sent >= msg_length:
                     return
                 sent = bytes_sent
@@ -1082,11 +1166,11 @@ class ConnectionHandler:
                 pinned_chunk = msg_length
             if sent == 0:
                 tail_len = msg_length
-                self._write_buf.extend(msg)
+                io.write_buf.extend(msg)
             else:
                 with memoryview(msg) as view, view[sent:] as tail:
                     tail_len = len(tail)
-                    self._write_buf.extend(tail)
+                    io.write_buf.extend(tail)
         else:
             with memoryview(msg) as view:
                 while sent < msg_length:
@@ -1100,7 +1184,7 @@ class ConnectionHandler:
                         pinned_chunk = attempt_len
                         break
                     sent += bytes_sent
-                    self._last_send = time.monotonic()
+                    self._timers.last_send = time.monotonic()
                     if bytes_sent < attempt_len:
                         break
 
@@ -1109,76 +1193,74 @@ class ConnectionHandler:
 
                 with view[sent:] as tail:
                     tail_len = len(tail)
-                    self._write_buf.extend(tail)
+                    io.write_buf.extend(tail)
 
-        self._write_offset = 0
-        self._write_want_read = want_read
-        self._ssl_write_chunk = pinned_chunk
-        self._write_batch_remaining = tail_len
-        self._write_timeout = eff_timeout
-        self._write_deadline = time.monotonic() + eff_timeout
+        io.write_offset = 0
+        io.write_want_read = want_read
+        io.ssl_write_chunk = pinned_chunk
+        io.write_batch_remaining = tail_len
+        io.write_timeout = eff_timeout
+        io.write_deadline = time.monotonic() + eff_timeout
         self._sync_zk_interest()
 
     def _flush_write_buf(self) -> None:
         """Non-blocking flush of buffered outbound bytes."""
-        if not self._has_pending_write:
+        io = self._io
+        if not io.has_pending_write:
             self._sync_zk_interest()
             return
-        if self._socket is None:
+        if self._transport.socket is None:
             raise ConnectionDropped("socket closed")
 
         write_fn = self._get_write_fn()
-        is_tls = self._ssl_socket is not None
-        buf = self._write_buf
+        is_tls = self._transport.ssl_socket is not None
+        buf = io.write_buf
         buf_len = len(buf)
         with memoryview(buf) as full_view:
-            while self._write_offset < buf_len:
+            while io.write_offset < buf_len:
                 if is_tls:
-                    chunk_len = self._ssl_write_chunk or min(
-                        buf_len - self._write_offset, _SSL_WRITE_CHUNK
+                    chunk_len = io.ssl_write_chunk or min(
+                        buf_len - io.write_offset, _SSL_WRITE_CHUNK
                     )
                 else:
-                    chunk_len = buf_len - self._write_offset
-                if self._write_offset == 0 and chunk_len == buf_len:
+                    chunk_len = buf_len - io.write_offset
+                if io.write_offset == 0 and chunk_len == buf_len:
                     bytes_sent = _write_nonblocking_chunk(write_fn, full_view)
                 else:
                     with full_view[
-                        self._write_offset : self._write_offset + chunk_len
+                        io.write_offset : io.write_offset + chunk_len
                     ] as chunk:
                         bytes_sent = _write_nonblocking_chunk(write_fn, chunk)
                 if bytes_sent <= 0:
-                    self._write_want_read = bytes_sent == _WRITE_WANT_READ
+                    io.write_want_read = bytes_sent == _WRITE_WANT_READ
                     if is_tls:
-                        self._ssl_write_chunk = chunk_len
+                        io.ssl_write_chunk = chunk_len
                     break
-                self._write_want_read = False
-                self._ssl_write_chunk = 0
-                self._write_offset += bytes_sent
-                self._last_send = time.monotonic()
-                self._write_batch_remaining -= bytes_sent
-                if (
-                    self._write_batch_remaining <= 0
-                    and self._write_offset < buf_len
-                ):
-                    self._write_batch_remaining = buf_len - self._write_offset
-                    self._write_deadline = (
-                        self._last_send + self._write_timeout
+                io.write_want_read = False
+                io.ssl_write_chunk = 0
+                io.write_offset += bytes_sent
+                self._timers.last_send = time.monotonic()
+                io.write_batch_remaining -= bytes_sent
+                if io.write_batch_remaining <= 0 and io.write_offset < buf_len:
+                    io.write_batch_remaining = buf_len - io.write_offset
+                    io.write_deadline = (
+                        self._timers.last_send + io.write_timeout
                     )
 
-        if self._write_offset >= buf_len:
+        if io.write_offset >= buf_len:
             if buf_len > _SEND_BATCH_MAX:
-                self._write_buf = bytearray()
+                io.write_buf = bytearray()
             else:
                 buf.clear()
-            self._write_offset = 0
-            self._write_deadline = None
-            self._write_batch_remaining = 0
-            self._write_timeout = 0.0
-            self._write_want_read = False
-            self._ssl_write_chunk = 0
-        elif self._write_offset >= _SEND_BATCH_MAX:
-            del buf[: self._write_offset]
-            self._write_offset = 0
+            io.write_offset = 0
+            io.write_deadline = None
+            io.write_batch_remaining = 0
+            io.write_timeout = 0.0
+            io.write_want_read = False
+            io.ssl_write_chunk = 0
+        elif io.write_offset >= _SEND_BATCH_MAX:
+            del buf[: io.write_offset]
+            io.write_offset = 0
 
         self._sync_zk_interest()
 
@@ -1188,7 +1270,7 @@ class ConnectionHandler:
     ) -> None:
         """Called when there's something to read on the socket"""
         eff_timeout = (
-            self._read_timeout if read_timeout is None else read_timeout
+            self._timers.read_timeout if read_timeout is None else read_timeout
         )
         packet = self._read_packet(eff_timeout)
         if packet is None:
@@ -1211,7 +1293,8 @@ class ConnectionHandler:
         """
         limit = self.client.concurrent_request_limit
         terminal = self._is_terminal
-        batch = self._send_buf
+        io = self._io
+        batch = io.send_buf
         batch.clear()
         encode_into = encode_request_into
         requests = self._requests
@@ -1231,7 +1314,7 @@ class ConnectionHandler:
                 batch_limit = (
                     _SEND_BATCH_MAX
                     if terminal
-                    else max(1, _SEND_BATCH_MAX - self._pending_write_bytes)
+                    else max(1, _SEND_BATCH_MAX - io.pending_write_bytes)
                 )
                 while idx < len(popped):
                     request, async_object = popped[idx]
@@ -1304,7 +1387,7 @@ class ConnectionHandler:
                             pending_batch.clear()
                         self._write(batch, connect_timeout)
                         if len(batch) > _SEND_BATCH_MAX:
-                            batch = self._send_buf = bytearray()
+                            batch = io.send_buf = bytearray()
                         else:
                             batch.clear()
                         if self._has_pending_write and not terminal:
@@ -1313,7 +1396,7 @@ class ConnectionHandler:
                             _SEND_BATCH_MAX
                             if terminal
                             else max(
-                                1, _SEND_BATCH_MAX - self._pending_write_bytes
+                                1, _SEND_BATCH_MAX - io.pending_write_bytes
                             )
                         )
 
@@ -1335,7 +1418,7 @@ class ConnectionHandler:
                 if isinstance(cur_state, (Inactive, AuthFailed)):
                     requests.fail_all(cur_state.keeper_state)
             if len(batch) > _SEND_BATCH_MAX:
-                self._send_buf = bytearray()
+                io.send_buf = bytearray()
             else:
                 batch.clear()
 
@@ -1348,33 +1431,35 @@ class ConnectionHandler:
                 _PingInstance,
             )
         self._write(_PING_FRAME, connect_timeout)
-        self._roll_heartbeat_jitter()
+        self._timers.roll_heartbeat_jitter()
 
     def _maybe_probe_rw(self) -> None:
         """Probe for a read/write server outside the state-machine lock."""
-        if not self._probe_rw_pending:
+        loop = self._loop
+        if not loop.probe_rw_pending:
             return
-        self._probe_rw_pending = False
+        loop.probe_rw_pending = False
         if (
-            self._ro_mode is not None
+            loop.ro_mode is not None
             and self._state_machine.state.is_connecting_allowed
         ):
             max_timeout: float | None = None
-            if self._ping_outstanding and self._ping_sent_at > 0.0:
+            timers = self._timers
+            if timers.ping_outstanding and timers.ping_sent_at > 0.0:
                 now = time.monotonic()
-                _, jitter_time = self._get_heartbeat_deadline()
-                remaining = self._ping_deadline(jitter_time) - now
-                if self._last_recv > 0.0:
-                    recv_rem = (self._last_recv + self._read_timeout) - now
+                _, jitter_time = timers.heartbeat_deadline()
+                remaining = timers.ping_deadline(jitter_time) - now
+                if timers.last_recv > 0.0:
+                    recv_rem = (timers.last_recv + timers.read_timeout) - now
                     if recv_rem < remaining:
                         remaining = recv_rem
                 max_timeout = max(0.0, remaining * 0.5)
-            result = self._ro_mode.probe_next(max_timeout=max_timeout)
+            result = loop.ro_mode.probe_next(max_timeout=max_timeout)
             if (
                 result is not None
                 and self._state_machine.state.is_connecting_allowed
             ):
-                self._rw_server = result
+                loop.rw_server = result
                 raise RWServerAvailable()
 
     def zk_loop(self) -> None:
@@ -1414,7 +1499,7 @@ class ConnectionHandler:
         finally:
             # StopConnectionLoop wrote a wake byte; nothing selects after
             # the loop routine returns.
-            self._rw_server = None
+            self._loop.rw_server = None
             self._release_wakeup()
             self.connection_stopped.set()
 
@@ -1445,7 +1530,8 @@ class ConnectionHandler:
     def _connect_loop(self, retry: KazooRetry) -> object:
         # Iterate through the hosts a full cycle before starting over
         status = None
-        host_ports = self._host_ports = self._expand_client_hosts()
+        loop = self._loop
+        host_ports = loop.host_ports = self._expand_client_hosts()
 
         # Check for an empty hostlist, indicating none resolved
         if len(host_ports) == 0:
@@ -1458,12 +1544,12 @@ class ConnectionHandler:
             status = self._connect_attempt(host, hostip, port, retry)
             if status is STOP_CONNECTING:
                 break
-            while self._rw_server is not None:
+            while loop.rw_server is not None:
                 if self._check_is_terminal():
                     status = STOP_CONNECTING
                     break
-                rw_host, rw_hostip, rw_port = self._rw_server
-                self._rw_server = None
+                rw_host, rw_hostip, rw_port = loop.rw_server
+                loop.rw_server = None
                 self.logger.log(
                     BLATHER,
                     "Found r/w server to use, %s(%s):%s",
@@ -1484,49 +1570,9 @@ class ConnectionHandler:
         else:
             raise ForceRetryError("Reconnecting")
 
-    def _roll_heartbeat_jitter(self) -> float:
-        """Roll a fresh heartbeat jitter capped to ``read_timeout / 4``."""
-        # Cap jitter to read_timeout / 4 so read_timeout / 2 - jitter stays
-        # strictly positive even for short session timeouts (<= 1.2s).
-        self._heartbeat_jitter = min(
-            random.randint(1, 40) / 100.0, self._read_timeout / 4.0
-        )
-        return self._heartbeat_jitter
-
-    def _get_heartbeat_deadline(self) -> tuple[float, float]:
-        """Return ``(deadline, jitter)`` for the current activity."""
-        jitter = self._heartbeat_jitter
-        if jitter <= 0.0:
-            jitter = self._roll_heartbeat_jitter()
-        else:
-            cap = self._read_timeout / 4.0
-            if jitter > cap:
-                jitter = cap
-        ref_time = (
-            min(self._last_send, self._last_recv)
-            if self._last_recv > 0.0
-            else self._last_send
-        )
-        return ref_time + self._read_timeout / 2.0 - jitter, jitter
-
-    def _ping_deadline(self, jitter: float) -> float:
-        """Return when an outstanding ping counts as lost.
-
-        Anchored on the ping itself or the latest receive: bytes still
-        arriving, such as a large reply queued ahead of the ping reply, prove
-        the server alive. Later sends do not: they only fill the local socket
-        buffer.
-        """
-        ref_time = max(self._ping_sent_at, self._last_recv)
-        return ref_time + self._read_timeout / 2.0 - jitter
-
-    def _on_ping_received(self) -> None:
-        self._ping_outstanding = False
-        self._ping_sent_at = 0.0
-
     def _read_handshake_packet(self) -> None:
         """Read and process a Connect response packet during Handshaking."""
-        packet = self._read_packet(self._connect_timeout)
+        packet = self._read_packet(self._timers.connect_timeout)
         if packet is None:
             return
         if not isinstance(packet, Connect):
@@ -1548,14 +1594,15 @@ class ConnectionHandler:
 
     def _check_io_deadlines(self, now: float | None = None) -> None:
         """Raise KazooTimeoutError if buffered write or TLS read timed out."""
-        if self._write_deadline is None and self._read_write_deadline is None:
+        io = self._io
+        if io.write_deadline is None and io.read_write_deadline is None:
             return
         cur = time.monotonic() if now is None else now
-        if self._write_deadline is not None and cur >= self._write_deadline:
+        if io.write_deadline is not None and cur >= io.write_deadline:
             raise KazooTimeoutError("socket time-out during write")
         if (
-            self._read_write_deadline is not None
-            and cur >= self._read_write_deadline
+            io.read_write_deadline is not None
+            and cur >= io.read_write_deadline
         ):
             raise KazooTimeoutError("socket time-out during read")
 
@@ -1567,32 +1614,33 @@ class ConnectionHandler:
         """Compute the next selector timeout in seconds."""
         if state is None:
             state = self._state_machine.state
+        timers = self._timers
         cur: float | None = now
         if not state.is_connected:
-            if self._phase_deadline is not None:
+            if timers.phase_deadline is not None:
                 if cur is None:
                     cur = time.monotonic()
-                timeout = max(0.0, self._phase_deadline - cur)
+                timeout = max(0.0, timers.phase_deadline - cur)
             else:
-                timeout = self._connect_timeout
+                timeout = timers.connect_timeout
         elif isinstance(state, Closing):
-            if self._last_recv > 0.0:
+            if timers.last_recv > 0.0:
                 if cur is None:
                     cur = time.monotonic()
                 timeout = max(
-                    0.0, (self._last_recv + self._read_timeout) - cur
+                    0.0, (timers.last_recv + timers.read_timeout) - cur
                 )
             else:
-                timeout = self._read_timeout
+                timeout = timers.read_timeout
         else:
             if cur is None:
                 cur = time.monotonic()
-            deadline, jitter_time = self._get_heartbeat_deadline()
-            if self._ping_outstanding:
-                ping_rem = max(0.0, self._ping_deadline(jitter_time) - cur)
-                if self._last_recv > 0.0:
+            deadline, jitter_time = timers.heartbeat_deadline()
+            if timers.ping_outstanding:
+                ping_rem = max(0.0, timers.ping_deadline(jitter_time) - cur)
+                if timers.last_recv > 0.0:
                     recv_rem = max(
-                        0.0, (self._last_recv + self._read_timeout) - cur
+                        0.0, (timers.last_recv + timers.read_timeout) - cur
                     )
                     timeout = min(ping_rem, recv_rem)
                 else:
@@ -1600,26 +1648,27 @@ class ConnectionHandler:
             else:
                 timeout = (
                     max(0.0, deadline - cur)
-                    if self._last_send > 0.0
-                    else self._read_timeout
+                    if timers.last_send > 0.0
+                    else timers.read_timeout
                 )
-                if self._last_recv > 0.0:
+                if timers.last_recv > 0.0:
                     recv_rem = max(
-                        0.0, (self._last_recv + self._read_timeout) - cur
+                        0.0, (timers.last_recv + timers.read_timeout) - cur
                     )
                     if recv_rem < timeout and self._requests.has_in_flight:
                         timeout = recv_rem
 
-        if self._write_deadline is not None:
+        io = self._io
+        if io.write_deadline is not None:
             if cur is None:
                 cur = time.monotonic()
-            write_rem = max(0.0, self._write_deadline - cur)
+            write_rem = max(0.0, io.write_deadline - cur)
             if write_rem < timeout:
                 timeout = write_rem
-        if self._read_write_deadline is not None:
+        if io.read_write_deadline is not None:
             if cur is None:
                 cur = time.monotonic()
-            rw_rem = max(0.0, self._read_write_deadline - cur)
+            rw_rem = max(0.0, io.read_write_deadline - cur)
             if rw_rem < timeout:
                 timeout = rw_rem
         return timeout
@@ -1636,39 +1685,40 @@ class ConnectionHandler:
             return
         if now is None:
             now = time.monotonic()
+        timers = self._timers
         if (
-            self._last_recv > 0.0
-            and now - self._last_recv >= self._read_timeout
+            timers.last_recv > 0.0
+            and now - timers.last_recv >= timers.read_timeout
             and (
                 isinstance(state, Closing)
-                or self._ping_outstanding
+                or timers.ping_outstanding
                 or self._requests.has_in_flight
             )
         ):
             raise KazooTimeoutError("socket time-out: no response from server")
         if (
             isinstance(state, Connected)
-            and self._ping_outstanding
-            and self._ping_sent_at > 0.0
+            and timers.ping_outstanding
+            and timers.ping_sent_at > 0.0
         ):
-            _, jitter_time = self._get_heartbeat_deadline()
-            if now >= self._ping_deadline(jitter_time):
+            _, jitter_time = timers.heartbeat_deadline()
+            if now >= timers.ping_deadline(jitter_time):
                 reason = "outstanding heartbeat ping not received"
                 self.logger.warning("Connection dropped: %s", reason)
                 self._emit_event(ConnectionLostEvent(reason=reason))
                 return
         if (
             isinstance(state, Connected)
-            and not self._ping_outstanding
-            and self._last_send > 0.0
+            and not timers.ping_outstanding
+            and timers.last_send > 0.0
         ):
-            fresh_deadline, _ = self._get_heartbeat_deadline()
+            fresh_deadline, _ = timers.heartbeat_deadline()
             if now >= fresh_deadline:
-                self._ping_outstanding = True
-                self._send_ping(self._connect_timeout)
-                self._ping_sent_at = now
-                if self._ro_mode is not None:
-                    self._probe_rw_pending = True
+                timers.ping_outstanding = True
+                self._send_ping(timers.connect_timeout)
+                timers.ping_sent_at = now
+                if self._loop.ro_mode is not None:
+                    self._loop.probe_rw_pending = True
 
     def _read_for_state(self, state: ClientState) -> ClientState | None:
         """Read one packet for ``state``; return updated state or ``None``."""
@@ -1688,17 +1738,18 @@ class ConnectionHandler:
     def _dispatch_ready_events(self, ready: AbstractSet[str]) -> None:
         """Process ready selector handles and enforce session/phase timers."""
         state = self._state_machine.state
+        io = self._io
         if "zk_write" in ready:
-            if self._read_want_write:
+            if io.read_want_write:
                 next_state = self._read_for_state(state)
                 if next_state is None:
                     return
                 state = next_state
-            if self._has_pending_write and not self._write_want_read:
+            if io.has_pending_write and not io.write_want_read:
                 self._flush_write_buf()
 
         if "zk_socket" in ready:
-            if self._write_want_read and self._has_pending_write:
+            if io.write_want_read and io.has_pending_write:
                 self._flush_write_buf()
             next_state = self._read_for_state(state)
             if next_state is None:
@@ -1711,14 +1762,17 @@ class ConnectionHandler:
         if "wakeup" in ready:
             self._drain_wakeup()
             if state.is_connected:
-                self._send_request(self._connect_timeout)
+                self._send_request(self._timers.connect_timeout)
 
         state = self._state_machine.state
         now = time.monotonic()
         self._check_io_deadlines(now)
         if state.is_connected:
             self._check_session_health(now=now, state=state)
-        elif self._phase_deadline is not None and now >= self._phase_deadline:
+        elif (
+            self._timers.phase_deadline is not None
+            and now >= self._timers.phase_deadline
+        ):
             self._handle_poll_timeout(state)
 
     def _poll_step(self) -> None:
@@ -1737,18 +1791,17 @@ class ConnectionHandler:
                 )
             )
         ):
-            if self._wakeup_signaled:
+            if self._transport.wakeup_signaled:
                 self._drain_wakeup()
-            self._send_request(self._connect_timeout)
+            self._send_request(self._timers.connect_timeout)
             state = self._state_machine.state
 
+        io = self._io
         if self._frame_decoder.frame_ready:
-            self._replies_since_select += 1
-            should_yield = (
-                self._replies_since_select >= self._REPLIES_PER_YIELD
-            )
+            io.replies_since_select += 1
+            should_yield = io.replies_since_select >= self._REPLIES_PER_YIELD
             if should_yield:
-                self._replies_since_select = 0
+                io.replies_since_select = 0
                 self._yield_control()
                 state = self._state_machine.state
                 if not isinstance(
@@ -1759,12 +1812,12 @@ class ConnectionHandler:
                 self._check_io_deadlines(now)
                 if (
                     not state.is_connected
-                    and self._phase_deadline is not None
-                    and now >= self._phase_deadline
+                    and self._timers.phase_deadline is not None
+                    and now >= self._timers.phase_deadline
                 ):
                     self._handle_poll_timeout(state)
                     return
-                if self._has_pending_write and not self._write_want_read:
+                if io.has_pending_write and not io.write_want_read:
                     self._flush_write_buf()
             if isinstance(state, Handshaking):
                 self._read_handshake_packet()
@@ -1777,7 +1830,7 @@ class ConnectionHandler:
                         self._maybe_probe_rw()
             return
 
-        self._replies_since_select = 0
+        io.replies_since_select = 0
         timeout = self._compute_poll_timeout(state)
         ready = self._select(timeout)
         self._dispatch_ready_events(ready)
@@ -1790,7 +1843,7 @@ class ConnectionHandler:
                 self._state_machine.state,
                 (Handshaking, Authenticating, Connected, Closing),
             )
-            and self._socket is not None
+            and self._transport.socket is not None
         ):
             self._poll_step()
 
@@ -1806,9 +1859,9 @@ class ConnectionHandler:
         if self._is_terminal:
             return STOP_CONNECTING
 
-        self._socket = None
+        self._transport.socket = None
         self._frame_decoder.reset()
-        self._current_retry = retry
+        self._loop.current_retry = retry
 
         self._emit_event(ConnectAttemptStarted(host=host, port=port))
 
@@ -1833,16 +1886,17 @@ class ConnectionHandler:
                 session_timeout / 1000.0, num_hosts
             )
 
-            self._socket = self._open_socket(
+            sock = self._open_socket(
                 host,
                 hostip,
                 port,
                 socket_timeout,
             )
-            self._socket.setblocking(False)
-            self._ssl_socket = (
-                cast("ssl.SSLSocket", self._socket)
-                if hasattr(self._socket, "pending")
+            self._transport.socket = sock
+            sock.setblocking(False)
+            self._transport.ssl_socket = (
+                cast("ssl.SSLSocket", sock)
+                if hasattr(sock, "pending")
                 else None
             )
             if self._check_is_terminal():
@@ -1884,10 +1938,9 @@ class ConnectionHandler:
             SessionExpiredError,
             RWServerAvailable,
         ) as exc:
+            rw_server = self._loop.rw_server
             rw_server_addr = (
-                (self._rw_server[0], self._rw_server[2])
-                if self._rw_server
-                else None
+                (rw_server[0], rw_server[2]) if rw_server else None
             )
             mapped = _exception_to_event(
                 exc,
@@ -1906,7 +1959,7 @@ class ConnectionHandler:
             self.logger.exception("Unhandled exception in connection loop")
             raise
         finally:
-            self._current_retry = None
+            self._loop.current_retry = None
             self._dispose_sasl()
             self._close_socket()
             # The retry back-off sleep and the next connect do not

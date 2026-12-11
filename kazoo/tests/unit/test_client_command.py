@@ -21,8 +21,8 @@ class TestClientCommand:
     ) -> None:
         client = KazooClient(hosts="127.0.0.1:2181")
         client._state_machine.state = Connected()
-        client._connection._socket = Mock()
-        client._connection._socket.getpeername.return_value = (
+        client._connection._transport.socket = Mock()
+        client._connection._transport.socket.getpeername.return_value = (
             "127.0.0.1",
             2181,
         )
@@ -48,8 +48,8 @@ class TestClientCommand:
         client._state_machine.state = Connected(
             host="zk1.example.com", port=2281
         )
-        client._connection._socket = Mock()
-        client._connection._socket.getpeername.return_value = (
+        client._connection._transport.socket = Mock()
+        client._connection._transport.socket.getpeername.return_value = (
             "10.0.0.1",
             2281,
         )
@@ -73,22 +73,22 @@ class TestClientCommand:
     ) -> None:
         client = KazooClient(hosts="127.0.0.1:2181")
         client._state_machine.state = Connected(host="zk1.example", port=2181)
-        client._connection._socket = None
+        client._connection._transport.socket = None
 
         with pytest.raises(ConnectionLoss, match="No connection to server"):
             client.command(b"ruok")
 
         broken_sock = Mock()
         broken_sock.getpeername.side_effect = OSError("not connected")
-        client._connection._socket = broken_sock
+        client._connection._transport.socket = broken_sock
         with pytest.raises(ConnectionLoss, match="No connection to server"):
             client.command(b"ruok")
 
     def test_reads_multi_chunk_response_until_eof(self) -> None:
         client = KazooClient(hosts="127.0.0.1:2181")
         client._state_machine.state = Connected(host="127.0.0.1", port=2181)
-        client._connection._socket = Mock()
-        client._connection._socket.getpeername.return_value = (
+        client._connection._transport.socket = Mock()
+        client._connection._transport.socket.getpeername.return_value = (
             "127.0.0.1",
             2181,
         )
@@ -106,8 +106,8 @@ class TestClientCommand:
     def test_enforces_response_size_cap_and_closes_socket(self) -> None:
         client = KazooClient(hosts="127.0.0.1:2181")
         client._state_machine.state = Connected(host="127.0.0.1", port=2181)
-        client._connection._socket = Mock()
-        client._connection._socket.getpeername.return_value = (
+        client._connection._transport.socket = Mock()
+        client._connection._transport.socket.getpeername.return_value = (
             "127.0.0.1",
             2181,
         )
@@ -127,8 +127,8 @@ class TestClientCommand:
     def test_closes_socket_on_send_or_recv_error(self) -> None:
         client = KazooClient(hosts="127.0.0.1:2181")
         client._state_machine.state = Connected(host="127.0.0.1", port=2181)
-        client._connection._socket = Mock()
-        client._connection._socket.getpeername.return_value = (
+        client._connection._transport.socket = Mock()
+        client._connection._transport.socket.getpeername.return_value = (
             "127.0.0.1",
             2181,
         )
@@ -165,8 +165,8 @@ class TestClientCommand:
     def test_command_validates_cmd_type_before_opening_socket(self) -> None:
         client = KazooClient(hosts="127.0.0.1:2181")
         client._state_machine.state = Connected(host="127.0.0.1", port=2181)
-        client._connection._socket = Mock()
-        client._connection._socket.getpeername.return_value = (
+        client._connection._transport.socket = Mock()
+        client._connection._transport.socket.getpeername.return_value = (
             "127.0.0.1",
             2181,
         )
@@ -194,8 +194,8 @@ class TestClientCommand:
 
         client = KazooClient(hosts="127.0.0.1:2181", timeout=2.0)
         client._state_machine.state = Connected(host="127.0.0.1", port=2181)
-        client._connection._socket = Mock()
-        client._connection._socket.getpeername.return_value = (
+        client._connection._transport.socket = Mock()
+        client._connection._transport.socket.getpeername.return_value = (
             "127.0.0.1",
             2181,
         )

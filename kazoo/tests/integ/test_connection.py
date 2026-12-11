@@ -42,7 +42,7 @@ class TestConnectionHandler:
         zkclient._request_manager.queue.append(
             (Delete(zkclient.chroot, -1), async_object)
         )
-        zkclient._connection._write_sock.send(b"\0")
+        zkclient._connection._transport.write_sock.send(b"\0")
 
         with pytest.raises(ValueError):
             async_object.get()
@@ -70,14 +70,14 @@ class TestConnectionHandler:
         ev = threading.Event()
         path = "/" + uuid.uuid4().hex
         conn = zkclient._connection
-        orig_read_packet = conn._read_packet
-        _socket = conn._socket
+        orig_read_packet = ConnectionHandler._read_packet
+        _socket = conn._transport.socket
 
-        def timed_out_read(timeout, **kwargs):
-            if conn._socket is _socket:
+        def timed_out_read(self_conn, timeout, **kwargs):
+            if self_conn is conn and self_conn._transport.socket is _socket:
                 # for any socket read on current socket, simulate a timeout
                 raise KazooTimeoutError("socket time-out during read")
-            return orig_read_packet(timeout, **kwargs)
+            return orig_read_packet(self_conn, timeout, **kwargs)
 
         def back(state):
             if state == KazooState.CONNECTED:
@@ -85,12 +85,9 @@ class TestConnectionHandler:
 
         zkclient.add_listener(back)
         zkclient.create(path, b"1")
-        try:
-            conn._read_packet = timed_out_read
+        with patch.object(ConnectionHandler, "_read_packet", timed_out_read):
             with pytest.raises(ConnectionLoss):
                 zkclient.get(path)
-        finally:
-            conn._read_packet = orig_read_packet
         # the client reconnects automatically
         ev.wait(5)
         assert ev.is_set()
@@ -101,11 +98,14 @@ class TestConnectionHandler:
 
         ev = threading.Event()
         path = "/" + uuid.uuid4().hex
-        orig_write = zkclient._connection._write
+        conn = zkclient._connection
+        orig_write = ConnectionHandler._write
 
-        def delayed_write(msg, timeout=None):
-            # for any socket write, simulate a timeout
-            raise KazooTimeoutError("socket time-out during write")
+        def delayed_write(self_conn, msg, timeout=None):
+            if self_conn is conn:
+                # for any socket write, simulate a timeout
+                raise KazooTimeoutError("socket time-out during write")
+            return orig_write(self_conn, msg, timeout=timeout)
 
         def back(state):
             if state == KazooState.CONNECTED:
@@ -113,12 +113,9 @@ class TestConnectionHandler:
 
         zkclient.add_listener(back)
 
-        try:
-            zkclient._connection._write = delayed_write
+        with patch.object(ConnectionHandler, "_write", delayed_write):
             with pytest.raises(ConnectionLoss):
                 zkclient.create(path)
-        finally:
-            zkclient._connection._write = orig_write
         # the client reconnects automatically
         ev.wait(5)
         assert ev.is_set()
@@ -129,11 +126,14 @@ class TestConnectionHandler:
 
         ev = threading.Event()
         path = "/" + uuid.uuid4().hex
-        orig_write = zkclient._connection._write
+        conn = zkclient._connection
+        orig_write = ConnectionHandler._write
 
-        def delayed_write(msg, timeout=None):
-            # for any socket write, simulate a timeout
-            raise KazooTimeoutError("socket time-out during write")
+        def delayed_write(self_conn, msg, timeout=None):
+            if self_conn is conn:
+                # for any socket write, simulate a timeout
+                raise KazooTimeoutError("socket time-out during write")
+            return orig_write(self_conn, msg, timeout=timeout)
 
         def back(state):
             if state == KazooState.CONNECTED:
@@ -154,12 +154,9 @@ class TestConnectionHandler:
 
         with patch.object(Connect, "deserialize") as mock_deserialize:
             mock_deserialize.side_effect = bad_deserialize
-            try:
-                zkclient._connection._write = delayed_write
+            with patch.object(ConnectionHandler, "_write", delayed_write):
                 with pytest.raises(ConnectionLoss):
                     zkclient.create(path)
-            finally:
-                zkclient._connection._write = orig_write
             # the client reconnects automatically but the first attempt will
             # hit a deserialize failure. wait for that.
             deserialize_ev.wait(5)
@@ -180,8 +177,8 @@ class TestConnectionHandler:
         zkclient.start()
 
     def test_connection_sock(self, zkclient):
-        read_sock = zkclient._connection._read_sock
-        write_sock = zkclient._connection._write_sock
+        read_sock = zkclient._connection._transport.read_sock
+        write_sock = zkclient._connection._transport.write_sock
 
         assert read_sock is not None
         assert write_sock is not None
@@ -202,8 +199,8 @@ class TestConnectionHandler:
 
         # start client back up. should get a new, valid socket
         zkclient.start()
-        read_sock = zkclient._connection._read_sock
-        write_sock = zkclient._connection._write_sock
+        read_sock = zkclient._connection._transport.read_sock
+        write_sock = zkclient._connection._transport.write_sock
 
         assert read_sock is not None
         assert write_sock is not None
@@ -213,8 +210,8 @@ class TestConnectionHandler:
     def test_dirty_sock(self, zkclient):
         import selectors
 
-        read_sock = zkclient._connection._read_sock
-        write_sock = zkclient._connection._write_sock
+        read_sock = zkclient._connection._transport.read_sock
+        write_sock = zkclient._connection._transport.write_sock
 
         # add a stray byte to the socket and ensure that doesn't
         # blow up client. simulates case where some error leaves

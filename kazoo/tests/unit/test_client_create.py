@@ -638,7 +638,7 @@ class TestClientCreateAsync:
                 expected_exc = SessionExpiredError
             else:
                 client._state_machine.state = Connected()
-                client._connection._write_sock = None
+                client._connection._transport.write_sock = None
                 expected_exc = ConnectionClosedError
 
             calls: list[object] = []

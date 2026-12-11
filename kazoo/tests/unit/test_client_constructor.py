@@ -610,7 +610,7 @@ def test_start_refused_port_max_tries_one_cleans_up_threads() -> None:
 
     assert client.is_stopped is True
     assert client.handler.running is False
-    assert client._connection._connection_routine is None
+    assert client._connection._loop.routine is None
     after_threads = {
         t for t in threading.enumerate() if t.is_alive()
     } - before_threads
@@ -630,11 +630,11 @@ def test_start_refused_port_max_tries_one_cleans_up_threads() -> None:
         assert client2._connection.connection_stopped.wait(timeout=5.0)
         assert client2.is_stopped is True
         assert client2.handler.running is True
-        assert client2._connection._connection_routine is not None
+        assert client2._connection._loop.routine is not None
 
         client2.stop()
         assert client2.handler.running is False
-        assert client2._connection._connection_routine is None
+        assert client2._connection._loop.routine is None
     finally:
         client2.stop()
         client2.close()
@@ -681,7 +681,7 @@ def test_concurrent_start_async_single_flight_real_safe_close() -> None:
         # Start a real session so handler workers and zk_loop are active.
         initial_res = client.start_async()
         assert client.handler.running is True
-        assert client._connection._connection_routine is not None
+        assert client._connection._loop.routine is not None
 
         # Force client into AuthFailed so _needs_close() is True and
         # _reuse_active_conn_result() returns None, with real workers alive.
@@ -745,7 +745,7 @@ def test_concurrent_start_async_single_flight_real_safe_close() -> None:
         assert results[0] is client._conn_result
         assert not results[0].ready()  # type: ignore[attr-defined]
         assert client.handler.running is True
-        assert client._connection._connection_routine is not None
+        assert client._connection._loop.routine is not None
     finally:
         stop_accept.set()
         client.stop()
@@ -883,7 +883,7 @@ def test_start_async_waits_for_concurrent_stop() -> None:
         assert len(close_calls) == 1
         assert len(started) == 1
         assert client.handler.running is True
-        assert client._connection._connection_routine is not None
+        assert client._connection._loop.routine is not None
     finally:
         release.set()
         del client._safe_close
