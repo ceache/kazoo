@@ -17,6 +17,7 @@ import greenlet
 from gevent import socket
 from gevent.lock import RLock
 
+from kazoo.exceptions import KazooTimeoutError
 from kazoo.handlers import utils
 from kazoo.handlers._base import _SequentialHandlerBase
 from kazoo.handlers.utils import selector_select
@@ -67,8 +68,9 @@ def _is_gevent_waiter(callback: Any) -> bool:
 
 
 class AsyncResult(gevent.event.AsyncResult):  # type: ignore[type-arg]
-    """Gevent AsyncResult dispatching :meth:`rawlink` callbacks through the
-    handler's completion queue."""
+    """Gevent AsyncResult raising :exc:`~kazoo.exceptions.KazooTimeoutError`
+    on timeout, returning a ``bool`` from :meth:`wait`, and dispatching
+    :meth:`rawlink` callbacks through the handler's completion queue."""
 
     __slots__ = ("_handler", "_callbacks")
 
@@ -76,6 +78,20 @@ class AsyncResult(gevent.event.AsyncResult):  # type: ignore[type-arg]
         super().__init__()
         self._handler = handler
         self._callbacks: list[Callable[[Any], Any]] | None = None
+
+    def wait(self, timeout: float | None = None) -> bool:
+        super().wait(timeout)
+        return bool(self.ready())
+
+    def get(self, block: bool = True, timeout: float | None = None) -> Any:
+        if block and not self.ready():
+            self.wait(timeout)
+        if not self.ready():
+            raise KazooTimeoutError()
+        return super().get(block=False)
+
+    def get_nowait(self) -> Any:
+        return self.get(block=False)
 
     def _flush_callbacks(self) -> None:
         callbacks = self._callbacks
@@ -163,10 +179,6 @@ class SequentialGeventHandler(_SequentialHandlerBase, IHandler):
     def __init__(self) -> None:
         """Create a :class:`SequentialGeventHandler` instance"""
         super().__init__()
-
-    class timeout_exception(gevent.Timeout):
-        def __init__(self, msg: Any = None):
-            gevent.Timeout.__init__(self, exception=msg)
 
     def _current_worker(self) -> Any:
         return gevent.getcurrent()

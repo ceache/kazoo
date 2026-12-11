@@ -193,9 +193,6 @@ class IHandler(Protocol):
     def running(self) -> bool: ...
 
     @property
-    def timeout_exception(self) -> type[BaseException]: ...
-
-    @property
     def sleep_func(self) -> Callable[[float], Any]: ...
 
     @property
@@ -387,7 +384,7 @@ class IAsyncResult(Protocol):
         If nothing is available, raise
         :exc:`~kazoo.exceptions.KazooTimeoutError`."""
 
-    def wait(self, timeout: float | None = None) -> Any:
+    def wait(self, timeout: float | None = None) -> bool:
         """Block until the instance is ready.
 
         :param timeout: Maximum time in seconds to wait, or ``None`` to
