@@ -93,7 +93,6 @@ if TYPE_CHECKING:
     from types import TracebackType
     from typing import Annotated
 
-    from kazoo.handlers.gevent import SequentialGeventHandler
     from kazoo.interfaces import IAsyncResult, IHandler
     from kazoo.protocol.states import ZnodeStat
 
@@ -164,7 +163,7 @@ class KazooClient:
         hosts: str | list[str] = "127.0.0.1:2181",
         timeout: float = 10.0,
         client_id: tuple[int | None, bytes] | None = None,
-        handler: IHandler | SequentialGeventHandler | None = None,
+        handler: IHandler | None = None,
         default_acl: Sequence[ACL] | None = None,
         auth_data: Iterable[tuple[str, str]] | None = None,
         sasl_options: dict[str, str] | None = None,
@@ -195,7 +194,7 @@ class KazooClient:
         hosts: str | list[str] = "127.0.0.1:2181",
         timeout: float = 10.0,
         client_id: tuple[int | None, bytes] | None = None,
-        handler: IHandler | SequentialGeventHandler | None = None,
+        handler: IHandler | None = None,
         default_acl: Sequence[ACL] | None = None,
         auth_data: Iterable[tuple[str, str]] | None = None,
         sasl_options: dict[str, str] | None = None,
@@ -220,7 +219,7 @@ class KazooClient:
         hosts: str | list[str] = "127.0.0.1:2181",
         timeout: float = 10.0,
         client_id: tuple[int | None, bytes] | None = None,
-        handler: IHandler | SequentialGeventHandler | None = None,
+        handler: IHandler | None = None,
         default_acl: Sequence[ACL] | None = None,
         auth_data: Iterable[tuple[str, str]] | None = None,
         sasl_options: dict[str, str] | None = None,
@@ -352,10 +351,8 @@ class KazooClient:
         self.logger = logger or log
 
         # Record the handler strategy used
-        # FIXME we need to work on making SequentialGeventHandler being an
-        # IHandler to make this cleaner but for now this will do.
-        self.handler = cast(
-            "IHandler", handler if handler else SequentialThreadingHandler()
+        self.handler: IHandler = (
+            handler if handler else SequentialThreadingHandler()
         )
         if inspect.isclass(self.handler):
             raise ConfigurationError(
