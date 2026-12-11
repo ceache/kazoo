@@ -54,13 +54,21 @@ class TimeoutError(Exception):
     pass
 
 
+def _create_condition() -> Any:
+    return green_threading.Condition(  # type: ignore[attr-defined]
+        green_threading.Lock()  # type: ignore[attr-defined]
+    )
+
+
 class AsyncResult(utils.AsyncResult):
     """A one-time event that stores a value or an exception"""
+
+    __slots__ = ()
 
     def __init__(self, handler: IHandler):
         super().__init__(
             handler,
-            green_threading.Condition,  # type: ignore[attr-defined]
+            _create_condition,
             TimeoutError,
         )
 

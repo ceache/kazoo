@@ -258,6 +258,8 @@ class IAsyncResult(Protocol):
 
     """
 
+    __slots__ = ()
+
     def ready(self) -> bool:
         """Return `True` if and only if it holds a value or an
         exception"""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import functools
+import logging
 import select
 import selectors
 import socket
@@ -29,6 +30,8 @@ except ImportError:  # pragma: nocover
     HAS_FNCTL = False
 
 
+log = logging.getLogger(__name__)
+
 # sentinel objects
 # Note: This needs to be a unique object that is not None, as None is used to
 # indicate a successful result in AsyncResult.
@@ -42,6 +45,15 @@ CallbackFunc = Callable[..., None]
 class AsyncResult(IAsyncResult):
     """A one-time event that stores a value or an exception"""
 
+    __slots__ = (
+        "_handler",
+        "_exception",
+        "_condition",
+        "_callbacks",
+        "_timeout_factory",
+        "value",
+    )
+
     def __init__(
         self,
         handler: Any,
@@ -51,7 +63,7 @@ class AsyncResult(IAsyncResult):
         self._handler = handler
         self._exception: object | Exception | None = _NONE
         self._condition = condition_factory()
-        self._callbacks: list[CallbackFunc] = []
+        self._callbacks: list[CallbackFunc] | None = None
         self._timeout_factory = timeout_factory
         self.value: Any = None
 
@@ -70,20 +82,32 @@ class AsyncResult(IAsyncResult):
             return self._exception  # type: ignore[return-value]
         return None
 
+    def _settle(
+        self, value: Any, exception: Exception | None, method_name: str
+    ) -> None:
+        with self._condition:
+            if self._exception is not _NONE:
+                log.debug(
+                    "AsyncResult already settled; ignoring %s()",
+                    method_name,
+                )
+                return
+            if exception is None:
+                self.value = value
+            self._exception = exception
+            callbacks = self._callbacks
+            self._callbacks = None
+            self._condition.notify_all()
+        if callbacks:
+            self._do_callbacks(callbacks)
+
     def set(self, value: Any = None) -> None:
         """Store the value. Wake up the waiters."""
-        with self._condition:
-            self.value = value
-            self._exception = None
-            self._do_callbacks()
-            self._condition.notify_all()
+        self._settle(value, None, "set")
 
     def set_exception(self, exception: Exception) -> None:
         """Store the exception. Wake up the waiters."""
-        with self._condition:
-            self._exception = exception
-            self._do_callbacks()
-            self._condition.notify_all()
+        self._settle(None, exception, "set_exception")
 
     def get(self, block: bool = True, timeout: float | None = None) -> Any:
         """Return the stored value or raise the exception.
@@ -91,20 +115,17 @@ class AsyncResult(IAsyncResult):
         If there is no value raises TimeoutError.
 
         """
-        with self._condition:
-            if self._exception is not _NONE:
-                if self._exception is None:
-                    return self.value
-                raise self._exception  # type: ignore[misc]
-            elif block:
-                self._condition.wait(timeout)
-                if self._exception is not _NONE:
-                    if self._exception is None:
-                        return self.value
-                    raise self._exception  # type: ignore[misc]
-
-            # if we get to this point we timeout
+        exc = self._exception
+        if exc is _NONE:
+            with self._condition:
+                if self._exception is _NONE and block:
+                    self._condition.wait(timeout)
+                exc = self._exception
+        if exc is _NONE:
             raise self._timeout_factory()
+        if exc is None:
+            return self.value
+        raise exc  # type: ignore[misc]
 
     def get_nowait(self) -> Any:
         """Return the value or raise the exception without blocking.
@@ -116,21 +137,28 @@ class AsyncResult(IAsyncResult):
 
     def wait(self, timeout: float | None = None) -> bool:
         """Block until the instance is ready."""
+        if self._exception is not _NONE:
+            return True
         with self._condition:
-            if not self.ready():
+            if self._exception is _NONE:
                 self._condition.wait(timeout)
-        return self._exception is not _NONE
+            return self._exception is not _NONE
 
     def rawlink(self, callback: CallbackFunc) -> None:
         """Register a callback to call when a value or an exception is
         set"""
         with self._condition:
-            if callback not in self._callbacks:
-                self._callbacks.append(callback)
-
-            # Are we already set? Dispatch it now
             if self.ready():
-                self._do_callbacks()
+                dispatch_now = True
+            else:
+                dispatch_now = False
+                if self._callbacks is None:
+                    self._callbacks = [callback]
+                elif callback not in self._callbacks:
+                    self._callbacks.append(callback)
+
+        if dispatch_now:
+            self._do_callbacks([callback])
 
     def unlink(self, callback: CallbackFunc) -> None:
         """Remove the callback set by :meth:`rawlink`"""
@@ -139,22 +167,25 @@ class AsyncResult(IAsyncResult):
                 # Already triggered, ignore
                 return
 
-            if callback in self._callbacks:
+            if self._callbacks is not None and callback in self._callbacks:
                 self._callbacks.remove(callback)
 
-    def _do_callbacks(self) -> None:
+    def _do_callbacks(self, callbacks: list[CallbackFunc]) -> None:
         """Execute the callbacks that were registered by :meth:`rawlink`.
         If the handler is in running state this method only schedules
         the calls to be performed by the handler. If it's stopped,
         the callbacks are called right away."""
 
-        for callback in self._callbacks:
+        for callback in callbacks:
             if self._handler.running:
                 self._handler.completion_queue.put(
                     functools.partial(callback, self)
                 )
             else:
-                functools.partial(callback, self)()
+                try:
+                    callback(self)
+                except Exception:
+                    log.exception("Exception in AsyncResult callback")
 
 
 def _set_fd_cloexec(fd: Socket) -> None:
@@ -371,11 +402,15 @@ def wrap(
     def capture(
         function: Callable[GenericArgs, CapturedResult],
     ) -> Callable[GenericArgs, CapturedResult | None]:
-        @capture_exceptions(async_result)
+        @functools.wraps(function)
         def captured_function(
             *args: GenericArgs.args, **kwargs: GenericArgs.kwargs
         ) -> CapturedResult | None:
-            value = function(*args, **kwargs)
+            try:
+                value = function(*args, **kwargs)
+            except Exception as exc:
+                async_result.set_exception(exc)
+                return None
             if value is not None:
                 async_result.set(value)
             return value
