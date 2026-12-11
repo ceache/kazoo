@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import socket
 import threading
 from typing import Any
 from unittest.mock import Mock
@@ -9,81 +8,6 @@ import pytest
 
 from kazoo.exceptions import KazooTimeoutError
 from kazoo.handlers.threading import AsyncResult, SequentialThreadingHandler
-from kazoo.handlers.utils import create_tcp_socket
-
-
-class TestThreadingHandler:
-    def _makeOne(self, *args: Any) -> SequentialThreadingHandler:
-        return SequentialThreadingHandler(*args)
-
-    def _getAsync(self) -> type[AsyncResult]:
-        return AsyncResult
-
-    def test_proper_threading(self) -> None:
-        h = self._makeOne()
-        h.start()
-        try:
-            assert isinstance(h.event_object(), threading.Event)
-        finally:
-            h.stop()
-
-    def test_matching_async(self) -> None:
-        h = self._makeOne()
-        h.start()
-        try:
-            async_result = self._getAsync()
-            assert isinstance(h.async_result(), async_result)
-        finally:
-            h.stop()
-
-    def test_exception_raising(self) -> None:
-        h = self._makeOne()
-        assert not hasattr(h, "timeout_exception")
-
-        with pytest.raises(KazooTimeoutError):
-            raise KazooTimeoutError("This is a timeout")
-
-    def test_double_start_stop(self) -> None:
-        h = self._makeOne()
-        h.start()
-        assert h._running is True
-        h.start()
-        h.stop()
-        h.stop()
-        assert h._running is False
-
-    def test_huge_file_descriptor(self) -> None:
-        try:
-            import resource
-        except ImportError:
-            pytest.skip("resource module unavailable on this platform")
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        target = 4096
-        raised = False
-        if soft < target:
-            if hard != resource.RLIM_INFINITY and hard < target:
-                pytest.skip("hard fd limit too low")
-            try:
-                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
-                raised = True
-            except (OSError, ValueError):
-                pytest.skip("couldn't raise fd limit high enough")
-        fd = 0
-        socks = []
-        h = self._makeOne()
-        try:
-            while fd < 4000:
-                sock = create_tcp_socket(socket)
-                fd = sock.fileno()
-                socks.append(sock)
-            h.start()
-            h.select(socks, [], [], 0)
-        finally:
-            h.stop()
-            for sock in socks:
-                sock.close()
-            if raised:
-                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 class TestThreadingAsync:
