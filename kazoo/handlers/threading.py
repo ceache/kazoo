@@ -66,11 +66,17 @@ class KazooTimeoutError(Exception):
     pass
 
 
+def _create_condition() -> threading.Condition:
+    return threading.Condition(threading.Lock())
+
+
 class AsyncResult(utils.AsyncResult):
     """A one-time event that stores a value or an exception"""
 
+    __slots__ = ()
+
     def __init__(self, handler: Any) -> None:
-        super().__init__(handler, threading.Condition, KazooTimeoutError)
+        super().__init__(handler, _create_condition, KazooTimeoutError)
 
 
 class SequentialThreadingHandler(IHandler):
