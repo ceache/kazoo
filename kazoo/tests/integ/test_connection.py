@@ -1,6 +1,5 @@
 import os
 import socket
-import ssl
 import struct
 import threading
 import time
@@ -291,27 +290,6 @@ def _wait_for_read_only(
     )
 
 
-def _client_ssl_context(client):
-    if not client.use_ssl:
-        return None
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = client.check_hostname
-    ctx.verify_mode = (
-        ssl.CERT_REQUIRED if client.verify_certs else ssl.CERT_NONE
-    )
-    if client.verify_certs and not client.ca:
-        ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
-    if client.ca:
-        ctx.load_verify_locations(client.ca)
-    if client.certfile:
-        ctx.load_cert_chain(
-            certfile=client.certfile,
-            keyfile=client.keyfile,
-            password=client.keyfile_password,
-        )
-    return ctx
-
-
 @pytest.mark.zk_features(require=["readonly"])
 @pytest.mark.zk_version(">=3.4")
 def test_read_only(zkensemble):
@@ -374,7 +352,7 @@ def test_read_only(zkensemble):
         _wait_for_read_only(
             zkensemble.zk_ip,
             zkensemble.zk1_port,
-            ssl_context=_client_ssl_context(ro_client),
+            ssl_context=ro_client._get_ssl_context(),
         )
 
         # 3. Negative test: connecting with read_only=False to a Read-Only

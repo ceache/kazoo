@@ -7,6 +7,7 @@ contract (:class:`IAsyncResult`) and internal handler/socket protocols.
 
 from __future__ import annotations
 
+import ssl
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
@@ -191,6 +192,11 @@ class IHandler(Protocol):
     sleep_func: staticmethod[[float], None] = None  # type: ignore[assignment]
     queue_impl: type[queue.Queue[Any]] = None  # type: ignore[assignment]
 
+    @property
+    def ssl_context_cls(self) -> type[ssl.SSLContext]:
+        """Return the :class:`ssl.SSLContext` subclass used by this handler."""
+        return ssl.SSLContext
+
     def start(self) -> None:
         """Start the handler, used for setting up the handler."""
 
@@ -211,10 +217,22 @@ class IHandler(Protocol):
     def socket(self) -> Socket:
         """A socket method that implements Python's socket.socket API"""
 
-    # FIXME This should have a proper set of parameters.
-    def create_connection(self, *args: Any, **kwargs: Any) -> Socket:
-        """A socket method that implements Python's socket.create_connection
-        API"""
+    def create_connection(
+        self,
+        address: tuple[str, str | int],
+        timeout: float | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        server_hostname: str | None = None,
+    ) -> Socket:
+        """Create a TCP connection, optionally wrapped with ``ssl_context``.
+
+        :param address: ``(host, port)`` tuple to connect to.
+        :param timeout: Optional socket timeout in seconds.
+        :param ssl_context: Optional pre-built :class:`ssl.SSLContext` used
+            to wrap the socket when TLS is enabled.
+        :param server_hostname: Optional hostname for SNI and certificate
+            hostname verification when ``ssl_context`` is provided.
+        """
 
     def create_socket_pair(self) -> tuple[Socket, Socket]:
         """A socket method that implements Python's socket.socketpair API"""

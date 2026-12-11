@@ -31,7 +31,8 @@ class TestClientCommand:
             assert client.command(b"ruok") == "imok"
 
             kwargs = mock_create_connection.call_args.kwargs
-            assert kwargs["hostname"] == "127.0.0.1"
+            assert kwargs["server_hostname"] == "127.0.0.1"
+            assert kwargs["ssl_context"] is None
             sock.close.assert_called_once()
 
     def test_toctou_none_socket_or_getpeername_oserror_raises_connection_loss(

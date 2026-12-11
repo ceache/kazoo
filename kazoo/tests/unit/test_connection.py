@@ -697,12 +697,8 @@ class TestRWServerSelection:
         client = Mock()
         client._session_timeout = 10000
         client.use_ssl = True
-        client.keyfile = "k"
-        client.certfile = "c"
-        client.ca = "ca"
-        client.keyfile_password = "pw"
-        client.verify_certs = True
-        client.check_hostname = True
+        fake_ctx = Mock(name="ssl_context")
+        client._get_ssl_context.return_value = fake_ctx
         sock = Mock()
         sock.recv.return_value = b"rw"
         handler = Mock()
@@ -717,15 +713,9 @@ class TestRWServerSelection:
         assert result == ("rw.example", "10.0.0.2", 2182)
         handler.create_connection.assert_called_once_with(
             address=("10.0.0.2", 2182),
-            hostname="rw.example",
             timeout=1.0,
-            use_ssl=True,
-            keyfile="k",
-            certfile="c",
-            ca="ca",
-            keyfile_password="pw",
-            verify_certs=True,
-            check_hostname=True,
+            ssl_context=fake_ctx,
+            server_hostname="rw.example",
         )
         sock.settimeout.assert_called_once_with(1.0)
         sock.close.assert_called_once()

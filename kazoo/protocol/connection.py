@@ -271,17 +271,12 @@ class ConnectionHandler:
         timeout: float | None,
     ) -> Socket:
         client = self.client
+        ssl_context = client._get_ssl_context() if client.use_ssl else None
         return self.handler.create_connection(
             address=(hostip, port),
-            hostname=host,
             timeout=timeout,
-            use_ssl=client.use_ssl,
-            keyfile=client.keyfile,
-            certfile=client.certfile,
-            ca=client.ca,
-            keyfile_password=client.keyfile_password,
-            verify_certs=client.verify_certs,
-            check_hostname=client.check_hostname,
+            ssl_context=ssl_context,
+            server_hostname=host,
         )
 
     def _server_pinger(self) -> RWPinger:

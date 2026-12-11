@@ -7,7 +7,6 @@ import functools
 import logging
 import select
 import selectors
-import ssl
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
@@ -18,6 +17,7 @@ from typing_extensions import ParamSpec
 from kazoo.interfaces import FdLike, IAsyncResult
 
 if TYPE_CHECKING:
+    import ssl
     from types import ModuleType
 
     from kazoo.interfaces import Socket
@@ -267,57 +267,10 @@ def create_tcp_socket(module: ModuleType) -> Socket:
 def create_tcp_connection(
     module: ModuleType,
     address: tuple[str, str | int],
-    hostname: str | None = None,
     timeout: float | None = None,
-    use_ssl: bool = False,
-    ca: str | None = None,
-    certfile: str | None = None,
-    keyfile: str | None = None,
-    keyfile_password: str | None = None,
-    verify_certs: bool = True,
-    check_hostname: bool = False,
-    options: ssl.Options | None = None,
-    ciphers: str | None = None,
+    ssl_context: ssl.SSLContext | None = None,
+    server_hostname: str | None = None,
 ) -> Socket:
-    ssl_context: ssl.SSLContext | None = None
-    if use_ssl:
-        if check_hostname and not verify_certs:
-            raise ValueError(
-                "verify_certs must be True when check_hostname is True"
-            )
-        if keyfile and not certfile:
-            raise ValueError("certfile must be provided when keyfile is set")
-
-        # Disallow SSLv2 and SSLv3 (requiring TLSv1.0+) and OR in custom
-        # options without clobbering stdlib defaults.
-        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ssl_context.options |= ssl.OP_NO_SSLv2
-        ssl_context.options |= ssl.OP_NO_SSLv3
-        if options is not None:
-            ssl_context.options |= options
-
-        if ciphers:
-            ssl_context.set_ciphers(ciphers)
-
-        # We must set check_hostname to False prior to setting
-        # verify_mode to CERT_NONE.
-        ssl_context.check_hostname = check_hostname
-        ssl_context.verify_mode = (
-            ssl.CERT_REQUIRED if verify_certs else ssl.CERT_NONE
-        )
-        if verify_certs and not ca:
-            # Load default OS CA certs only when verifying without a
-            # private CA.
-            ssl_context.load_default_certs(ssl.Purpose.SERVER_AUTH)
-        if ca:
-            ssl_context.load_verify_locations(ca)
-        if certfile:
-            ssl_context.load_cert_chain(
-                certfile=certfile,
-                keyfile=keyfile,
-                password=keyfile_password,
-            )
-
     end = None
     if timeout is None:
         # thanks to create_connection() developers for
@@ -343,7 +296,7 @@ def create_tcp_connection(
                 "Socket",
                 ssl_context.wrap_socket(
                     raw_sock,
-                    server_hostname=hostname,
+                    server_hostname=server_hostname,
                     do_handshake_on_connect=False,
                 ),
             )

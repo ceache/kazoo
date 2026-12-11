@@ -11,6 +11,7 @@ import gevent.event
 import gevent.hub
 import gevent.queue
 import gevent.selectors
+import gevent.ssl
 import gevent.thread
 import greenlet
 from gevent import socket
@@ -21,6 +22,8 @@ from kazoo.handlers._base import _SequentialHandlerBase
 from kazoo.handlers.utils import selector_select
 
 if TYPE_CHECKING:
+    import ssl
+
     from kazoo.interfaces import (
         Event,
         FdLike,
@@ -153,6 +156,7 @@ class SequentialGeventHandler(_SequentialHandlerBase):
     queue_impl = gevent.queue.Queue
     queue_empty = gevent.queue.Empty
     sleep_func = staticmethod(gevent.sleep)
+    ssl_context_cls = gevent.ssl.SSLContext
 
     def __init__(self) -> None:
         """Create a :class:`SequentialGeventHandler` instance"""
@@ -184,8 +188,20 @@ class SequentialGeventHandler(_SequentialHandlerBase):
     def socket(self) -> Socket:
         return utils.create_tcp_socket(socket)
 
-    def create_connection(self, *args: Any, **kwargs: Any) -> Socket:
-        return utils.create_tcp_connection(socket, *args, **kwargs)
+    def create_connection(
+        self,
+        address: tuple[str, str | int],
+        timeout: float | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        server_hostname: str | None = None,
+    ) -> Socket:
+        return utils.create_tcp_connection(
+            socket,
+            address,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            server_hostname=server_hostname,
+        )
 
     def create_socket_pair(self) -> tuple[Socket, Socket]:
         return utils.create_socket_pair(socket)
