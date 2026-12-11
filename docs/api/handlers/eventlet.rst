@@ -8,11 +8,7 @@
 Public API
 ++++++++++
 
+Create an instance and pass it to :class:`~kazoo.client.KazooClient` as
+``handler=``. The handler's methods and attributes are internal.
+
     .. autoclass:: SequentialEventletHandler
-        :members:
-
-Private API
-+++++++++++
-
-  .. autoclass:: AsyncResult
-     :members:

@@ -71,7 +71,7 @@ class DataWatch:
     close command), the DataWatch will no longer get updates.
 
     If the function supplied takes three arguments, then the third one
-    will be a :class:`~kazoo.protocol.states.WatchedEvent`. It will
+    will be a :class:`~kazoo.client.WatchedEvent`. It will
     only be set if the change to the data occurs as a result of the
     server notifying the watch that there has been a change. Events
     like reconnection or the first call will not include an event.
@@ -299,7 +299,7 @@ class ExistingDataWatch(DataWatch):
     close command), the DataWatch will no longer get updates.
 
     If the function supplied takes three arguments, then the third one
-    will be a :class:`~kazoo.protocol.states.WatchedEvent`. It will
+    will be a :class:`~kazoo.client.WatchedEvent`. It will
     only be set if the change to the data occurs as a result of the
     server notifying the watch that there has been a change. Events
     like reconnection or the first call will not include an event.
