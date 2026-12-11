@@ -68,3 +68,25 @@ def test_retry_options_dict() -> None:
     assert isinstance(client._retry, KazooRetry)
     assert client._retry.max_tries == 99
     assert client._conn_retry.delay == 99
+
+
+def test_constructor_timeout_validation() -> None:
+    for bad_timeout in (
+        0,
+        0.0,
+        -1,
+        -0.5,
+        0.0005,
+        True,
+        False,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        "10",
+        None,
+    ):
+        with pytest.raises(ConfigurationError, match="timeout"):
+            KazooClient(timeout=bad_timeout)  # type: ignore[arg-type]
+
+    min_timeout_client = KazooClient(timeout=0.001)
+    assert min_timeout_client._session_timeout == 1
