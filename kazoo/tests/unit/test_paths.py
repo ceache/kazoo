@@ -81,6 +81,89 @@ class TestPrefixRoot:
         assert paths._prefix_root("/a", "/b/c") == "/a/b/c"
         assert paths._prefix_root("/a", "//b/c.") == "/a/b/c."
 
+    def test_prefix_root_hidden_and_relative_dots(self) -> None:
+        assert paths._prefix_root("", "/.hidden") == "/.hidden"
+        assert paths._prefix_root("/app", "/.hidden") == "/app/.hidden"
+        assert paths._prefix_root("/app", "/a/.hidden/b") == "/app/a/.hidden/b"
+        assert paths._prefix_root("/.hidden", "/node") == "/.hidden/node"
+        assert paths._prefix_root("", "/a./b../c") == "/a./b../c"
+        assert paths._prefix_root("/app", "/a./b../c") == "/app/a./b../c"
+
+        for bad_root, bad_path in (
+            ("", "/."),
+            ("", "/.."),
+            ("", "/a/./b"),
+            ("", "/a/../b"),
+            ("/app", "/."),
+            ("/app", "/.."),
+            ("/app", "/a/../b"),
+            ("/.", "/node"),
+            ("/app/..", "/node"),
+        ):
+            with pytest.raises(ValueError, match="relative paths not allowed"):
+                paths._prefix_root(bad_root, bad_path)
+
+    def test_prefix_root_trailing_and_chroot_combinations(self) -> None:
+        assert paths._prefix_root("", "/", trailing=False) == "/"
+        assert paths._prefix_root("", "/", trailing=True) == "/"
+        assert paths._prefix_root("", "/a/b/", trailing=False) == "/a/b"
+        assert paths._prefix_root("", "/a/b/", trailing=True) == "/a/b/"
+        assert paths._prefix_root("/app", "/", trailing=False) == "/app"
+        assert paths._prefix_root("/app", "/", trailing=True) == "/app/"
+        assert (
+            paths._prefix_root("/app", "/a/b/", trailing=False) == "/app/a/b"
+        )
+        assert (
+            paths._prefix_root("/app", "/a/b/", trailing=True) == "/app/a/b/"
+        )
+        assert paths._prefix_root("/app", "/a/b", trailing=False) == "/app/a/b"
+        assert paths._prefix_root("/app", "/a/b", trailing=True) == "/app/a/b"
+
+    @pytest.mark.parametrize(
+        "root",
+        ["", "/", "/app", "/app/", "//app", "/app/sub", "app", "/.hidden"],
+    )
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "",
+            "/",
+            "//",
+            "/a",
+            "/a/",
+            "/a/b",
+            "/a/b/",
+            "/a//b/",
+            "a/b",
+            "a/b/",
+            "/.hidden",
+            "/.hidden/",
+            "/a./b../c",
+            "/.",
+            "/..",
+            "/a/../b",
+        ],
+    )
+    @pytest.mark.parametrize("trailing", [False, True])
+    def test_prefix_root_matches_reference_implementation(
+        self, root: str, path: str, trailing: bool
+    ) -> None:
+        def reference() -> str:
+            return paths.normpath(
+                paths.join(paths._norm_root(root), path.lstrip("/")),
+                trailing=trailing,
+            )
+
+        try:
+            expected = reference()
+        except ValueError:
+            with pytest.raises(ValueError):
+                paths._prefix_root(root, path, trailing=trailing)
+        else:
+            assert (
+                paths._prefix_root(root, path, trailing=trailing) == expected
+            )
+
 
 class TestNormRoot:
     def test_norm_root(self) -> None:
