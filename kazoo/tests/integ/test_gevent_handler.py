@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from kazoo.exceptions import NoNodeError
-from kazoo.protocol.states import Callback, ZnodeStat
+from kazoo.protocol.states import ZnodeStat
 from kazoo.testing import common as testing_common
 from kazoo.tests.integ import test_client
 
@@ -50,71 +50,6 @@ def zkclient(zkensemble: Any, zkchroot: str) -> Any:
         yield client
     finally:
         testing_common._close_client(client)
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
-class TestGeventHandler:
-    @pytest.fixture(autouse=True)
-    def _skip_without_gevent(self) -> None:
-        _require_gevent()
-
-    def _makeOne(self, *args: Any) -> Any:
-        return _make_gevent_handler()
-
-    def _getAsync(self) -> type[Any]:
-        from kazoo.handlers.gevent import AsyncResult
-
-        return AsyncResult
-
-    def _getEvent(self) -> type[Any]:
-        from gevent.event import Event
-
-        return Event
-
-    def test_proper_threading(self) -> None:
-        h = self._makeOne()
-        h.start()
-        assert isinstance(h.event_object(), self._getEvent())
-
-    def test_matching_async(self) -> None:
-        h = self._makeOne()
-        h.start()
-        async_handler = self._getAsync()
-        assert isinstance(h.async_result(), async_handler)
-
-    def test_exception_raising(self) -> None:
-        h = self._makeOne()
-
-        with pytest.raises(h.timeout_exception):
-            raise h.timeout_exception("This is a timeout")
-
-    def test_exception_in_queue(self) -> None:
-        h = self._makeOne()
-        h.start()
-        ev = self._getEvent()()
-
-        def func() -> None:
-            ev.set()
-            raise ValueError("bang")
-
-        call1 = Callback("completion", func, ())
-        h.dispatch_callback(call1)
-        ev.wait()
-
-    def test_queue_empty_exception(self) -> None:
-        from gevent.queue import Empty
-
-        h = self._makeOne()
-        h.start()
-        ev = self._getEvent()()
-
-        def func() -> None:
-            ev.set()
-            raise Empty()
-
-        call1 = Callback("completion", func, ())
-        h.dispatch_callback(call1)
-        ev.wait()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")

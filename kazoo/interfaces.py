@@ -92,7 +92,7 @@ class ReentrantLock(Protocol):
     In python 3.14+, it's the same as Lock, which adds to the fun.
     """
 
-    def __enter__(self) -> None: ...
+    def __enter__(self) -> bool | None: ...
 
     def __exit__(
         self,
