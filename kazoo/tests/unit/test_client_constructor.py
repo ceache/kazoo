@@ -28,6 +28,35 @@ def test_chroot() -> None:
     )
 
 
+def test_set_hosts_atomic_on_error() -> None:
+    """Failed set_hosts() leaves hosts, chroot, and randomize_hosts intact."""
+    client = KazooClient(hosts="127.0.0.1:2181/app", randomize_hosts=True)
+    orig_hosts = list(client.hosts)
+
+    with pytest.raises(ConfigurationError):
+        client.set_hosts("127.0.0.2:2182/other", randomize_hosts=False)
+    assert client.hosts == orig_hosts
+    assert client.chroot == "/app"
+    assert client.randomize_hosts is True
+
+    with pytest.raises(ValueError):
+        client.set_hosts([], randomize_hosts=False)
+    assert client.hosts == orig_hosts
+    assert client.chroot == "/app"
+    assert client.randomize_hosts is True
+
+    with pytest.raises(ValueError):
+        client.set_hosts("127.0.0.2:0/app", randomize_hosts=False)
+    assert client.hosts == orig_hosts
+    assert client.chroot == "/app"
+    assert client.randomize_hosts is True
+
+    client.set_hosts(["127.0.0.2:2182", " /app"], randomize_hosts=False)
+    assert client.hosts == [("127.0.0.2", 2182)]
+    assert client.chroot == "/app"
+    assert client.randomize_hosts is False
+
+
 def test_connection_timeout() -> None:
     from kazoo.handlers.threading import (
         KazooTimeoutError,
