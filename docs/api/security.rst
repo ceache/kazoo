@@ -12,6 +12,8 @@ Public API
 
     .. autoclass:: Id
 
+    .. autoclass:: Permissions
+
     .. autofunction:: make_digest_acl
 
 Private API
@@ -20,5 +22,3 @@ Private API
     .. autofunction:: make_acl
 
     .. autofunction:: make_digest_acl_credential
-
-    .. autoclass: ACLPermission
