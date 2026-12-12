@@ -3,12 +3,16 @@ from __future__ import annotations
 import pytest
 
 from kazoo.client import KazooClient, _create_opcode
-from kazoo.exceptions import UnimplementedError
+from kazoo.exceptions import NodeExistsError, NoNodeError, UnimplementedError
 from kazoo.protocol.serialization import (
     Create,
     Create2,
     CreateContainer,
     CreateTTL,
+    Exists,
+    ReplyHeader,
+    ResponsePacket,
+    Sync,
 )
 from kazoo.protocol.states import ZnodeStat
 from kazoo.security import ACL, OPEN_ACL_UNSAFE, Id
@@ -442,11 +446,18 @@ class TestClientCreateAsync:
 
         def mock_call(op, async_result):  # type: ignore[no-untyped-def]
             sent_ops.append(op)
-            if op.type == Create.type:
-                async_result.set("/app/node")
-            else:
-                async_result.set(("/app/node", stat))
-            return True
+            raw_resp: object = (
+                "/app/node" if op.type == Create.type else ("/app/node", stat)
+            )
+            client._connection._packet_router.read_response(
+                ResponsePacket(
+                    header=ReplyHeader(xid=1, zxid=1, err=0),
+                    request=op,
+                    async_object=async_result,
+                    response=raw_resp,
+                )
+            )
+            return None
 
         client._call = mock_call  # type: ignore[method-assign]
         result = client.create(
@@ -474,35 +485,175 @@ class TestClientCreateAsync:
             assert result == "/node"
             assert isinstance(result, str)
 
-    def test_transaction_create_include_data_strips_stat_when_false(
+    def test_sync_async_and_create_async_direct_call_without_double_result(
         self,
     ) -> None:
-        client = KazooClient(hosts="127.0.0.1:2181")
+        """sync_async and create_async(makepath=False) use direct _call."""
+        client = KazooClient(hosts="127.0.0.1:2181/app")
         stat = ZnodeStat(1, 2, 3, 4, 0, 0, 0, 0, 4, 0, 1)
+        captured: list[tuple[object, object]] = []
 
-        def mock_call(_op, async_result):  # type: ignore[no-untyped-def]
-            async_result.set(
-                [
-                    ("/cnt", stat),
-                    ("/cnt_stat", stat),
-                    ("/ttl", stat),
-                    ("/ttl_stat", stat),
-                ]
+        def mock_call(op, async_result):  # type: ignore[no-untyped-def]
+            captured.append((op, async_result))
+            raw_resp: object = (
+                op.path
+                if op.type in (Sync.type, Create.type)
+                else (op.path, stat)
             )
-            return True
+            client._connection._packet_router.read_response(
+                ResponsePacket(
+                    header=ReplyHeader(xid=1, zxid=1, err=0),
+                    request=op,
+                    async_object=async_result,
+                    response=raw_resp,
+                )
+            )
+            return None
 
         client._call = mock_call  # type: ignore[method-assign]
-        tx = client.transaction()
-        tx.create("/cnt", b"data", container=True)
-        tx.create("/cnt_stat", b"data", container=True, include_data=True)
-        tx.create("/ttl", b"data", ttl=1000)
-        tx.create("/ttl_stat", b"data", ttl=1000, include_data=True)
-        assert tx.commit() == [
-            "/cnt",
-            ("/cnt_stat", stat),
-            "/ttl",
-            ("/ttl_stat", stat),
-        ]
+
+        # sync_async passes its returned AsyncResult directly to _call.
+        sync_ar = client.sync_async("/sub/node")
+        assert captured[-1][1] is sync_ar
+        assert isinstance(captured[-1][0], Sync)
+        assert sync_ar.get() == "/sub/node"
+
+        # create_async(makepath=False) uses direct _call when shape matches.
+        create_ar = client.create_async("/sub/c1")
+        assert captured[-1][1] is create_ar
+        assert create_ar.get() == "/sub/c1"
+
+        create2_ar = client.create_async("/sub/c2", include_data=True)
+        assert captured[-1][1] is create2_ar
+        assert create2_ar.get() == ("/sub/c2", stat)
+
+        cont_data_ar = client.create_async(
+            "/sub/cc", container=True, include_data=True
+        )
+        assert captured[-1][1] is cont_data_ar
+        assert cont_data_ar.get() == ("/sub/cc", stat)
+
+        # container/ttl with include_data=False still returns str (not tuple).
+        cont_str_ar = client.create_async(
+            "/sub/cc2", container=True, include_data=False
+        )
+        assert cont_str_ar.get() == "/sub/cc2"
+        assert isinstance(cont_str_ar.get(), str)
+
+    @pytest.mark.parametrize("include_data", [False, True])
+    def test_create_async_makepath_true_with_chroot(
+        self, include_data: bool
+    ) -> None:
+        """makepath=True unchroots via PacketRouter and obeys include_data."""
+        import posixpath
+
+        client = KazooClient(hosts="127.0.0.1:2181/app")
+        nodes: set[str] = {"/", "/app"}
+        stat = ZnodeStat(1, 2, 3, 4, 0, 0, 0, 0, 4, 0, 1)
+
+        def mock_call(op, async_result):  # type: ignore[no-untyped-def]
+            if isinstance(op, Exists):
+                async_result.set(stat if op.path in nodes else None)
+                return None
+            if isinstance(op, (Create, Create2)):
+                parent = posixpath.dirname(op.path) or "/"
+                if parent not in nodes:
+                    async_result.set_exception(NoNodeError())
+                    return None
+                nodes.add(op.path)
+                raw_resp: object = (
+                    op.path if isinstance(op, Create) else (op.path, stat)
+                )
+                client._connection._packet_router.read_response(
+                    ResponsePacket(
+                        header=ReplyHeader(xid=1, zxid=1, err=0),
+                        request=op,
+                        async_object=async_result,
+                        response=raw_resp,
+                    )
+                )
+                return None
+            raise AssertionError(f"Unexpected op: {op!r}")
+
+        client._call = mock_call  # type: ignore[method-assign]
+        res = client.create(
+            "/a/b", b"data", makepath=True, include_data=include_data
+        )
+        assert "/app/a" in nodes
+        assert "/app/a/b" in nodes
+        if include_data:
+            assert res == ("/a/b", stat)
+        else:
+            assert res == "/a/b"
+
+    @pytest.mark.parametrize("backend", ["threading", "gevent", "eventlet"])
+    @pytest.mark.parametrize(
+        "scenario", ["inactive", "auth_failed", "expired", "wake_failed"]
+    )
+    def test_create_async_short_circuit_fires_callback_once(
+        self, backend: str, scenario: str
+    ) -> None:
+        """Short-circuit create_async() fires rawlink callbacks once."""
+        from kazoo.exceptions import (
+            AuthFailedError,
+            ConnectionClosedError,
+            SessionExpiredError,
+        )
+        from kazoo.protocol.statemachine import (
+            AuthFailed,
+            Connected,
+            ExpiredSession,
+            Inactive,
+        )
+
+        if backend == "threading":
+            from kazoo.handlers.threading import SequentialThreadingHandler
+
+            handler: object = SequentialThreadingHandler()
+        elif backend == "gevent":
+            pytest.importorskip("gevent")
+            from kazoo.handlers.gevent import SequentialGeventHandler
+
+            handler = SequentialGeventHandler()
+        else:
+            pytest.importorskip("eventlet")
+            from kazoo.handlers.eventlet import SequentialEventletHandler
+
+            handler = SequentialEventletHandler()
+
+        handler.start()  # type: ignore[attr-defined]
+        try:
+            client = KazooClient(
+                hosts="127.0.0.1:2181",
+                handler=handler,  # type: ignore[arg-type]
+            )
+            if scenario == "inactive":
+                client._state_machine.state = Inactive()
+                expected_exc: type[Exception] = ConnectionClosedError
+            elif scenario == "auth_failed":
+                client._state_machine.state = AuthFailed()
+                expected_exc = AuthFailedError
+            elif scenario == "expired":
+                client._state_machine.state = ExpiredSession()
+                expected_exc = SessionExpiredError
+            else:
+                client._state_machine.state = Connected()
+                client._connection._transport.write_sock = None
+                expected_exc = ConnectionClosedError
+
+            calls: list[object] = []
+            res = client.create_async("/test")
+            assert res.ready()
+            assert isinstance(res.exception, expected_exc)
+            res.rawlink(calls.append)
+
+            # Drain completion worker so any duplicate scheduled callback runs.
+            done = handler.event_object()  # type: ignore[attr-defined]
+            handler.completion_queue.put(done.set)  # type: ignore[attr-defined]
+            assert done.wait(timeout=2.0)
+            assert len(calls) == 1
+        finally:
+            handler.stop()  # type: ignore[attr-defined]
 
 
 class TestClientCreateErrorHandling:
@@ -563,3 +714,118 @@ class TestClientCreateErrorHandling:
         results = t.commit()
         assert len(results) == 1
         assert isinstance(results[0], UnimplementedError)
+
+
+def _install_memory_tree(
+    client: KazooClient,
+) -> dict[str, bytes | None]:
+    """Wire ``client._call`` to an in-memory ZooKeeper node tree."""
+    import posixpath
+
+    nodes: dict[str, bytes | None] = {"/": b""}
+    seq_counter = 0
+    stat = ZnodeStat(1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 1)
+
+    def mock_call(op, async_result):  # type: ignore[no-untyped-def]
+        nonlocal seq_counter
+        if isinstance(op, Exists):
+            async_result.set(stat if op.path in nodes else None)
+            return True
+        if isinstance(op, Create):
+            if op.flags & 2:
+                # Sequence node: trailing slash creates child under that dir.
+                parent = (
+                    op.path.rstrip("/")
+                    if op.path.endswith("/")
+                    else posixpath.dirname(op.path)
+                ) or "/"
+                if parent not in nodes:
+                    async_result.set_exception(NoNodeError())
+                    return True
+                full_path = f"{op.path}{seq_counter:010d}"
+                seq_counter += 1
+                nodes[full_path] = op.data
+                async_result.set(full_path)
+                return True
+            parent = posixpath.dirname(op.path) or "/"
+            if parent not in nodes:
+                async_result.set_exception(NoNodeError())
+                return True
+            if op.path in nodes:
+                async_result.set_exception(NodeExistsError())
+                return True
+            nodes[op.path] = op.data
+            async_result.set(op.path)
+            return True
+        raise AssertionError(f"Unexpected op: {op!r}")
+
+    client._call = mock_call  # type: ignore[method-assign]
+    return nodes
+
+
+class TestCreateMakepathAndEnsurePath:
+    """Unit tests for trailing-slash handling in create/ensure_path."""
+
+    def test_create_makepath_trailing_slash_preserves_data(self) -> None:
+        client = KazooClient(hosts="127.0.0.1:2181")
+        nodes = _install_memory_tree(client)
+
+        created = client.create("/a/b/", b"hello", makepath=True)
+        assert created == "/a/b"
+        assert nodes["/a"] == b""
+        assert nodes["/a/b"] == b"hello"
+
+        created_multi = client.create("/x/y///", b"world", makepath=True)
+        assert created_multi == "/x/y"
+        assert nodes["/x"] == b""
+        assert nodes["/x/y"] == b"world"
+
+    def test_create_sequence_makepath_trailing_slash(self) -> None:
+        client = KazooClient(hosts="127.0.0.1:2181")
+        nodes = _install_memory_tree(client)
+
+        created = client.create("/a/b/", b"seq", sequence=True, makepath=True)
+        assert created == "/a/b/0000000000"
+        assert nodes["/a"] == b""
+        assert nodes["/a/b"] == b""
+        assert nodes["/a/b/0000000000"] == b"seq"
+
+    def test_ensure_path_async_trailing_slash_and_return_contract(
+        self,
+    ) -> None:
+        client = KazooClient(hosts="127.0.0.1:2181")
+        nodes = _install_memory_tree(client)
+
+        # Creating a missing path with trailing slash succeeds and returns str.
+        created = client.ensure_path_async("/a/b/").get()
+        assert created == "/a/b"
+        assert isinstance(created, str)
+        assert "/a" in nodes
+        assert "/a/b" in nodes
+
+        # Calling again on an existing path returns literal True.
+        existing = client.ensure_path("/a/b/")
+        assert existing is True
+
+    def test_ensure_path_async_node_exists_race_returns_true(self) -> None:
+        client = KazooClient(hosts="127.0.0.1:2181")
+
+        def mock_call(op, async_result):  # type: ignore[no-untyped-def]
+            if isinstance(op, Exists):
+                # Parent "/" exists; target "/a" reports missing before race.
+                stat = ZnodeStat(1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 1)
+                async_result.set(stat if op.path == "/" else None)
+                return True
+            if isinstance(op, Create):
+                async_result.set_exception(NodeExistsError())
+                return True
+            raise AssertionError(f"Unexpected op: {op!r}")
+
+        client._call = mock_call  # type: ignore[method-assign]
+        result = client.ensure_path_async("/a/").get()
+        assert result is True
+
+    def test_ensure_path_async_invalid_path_type(self) -> None:
+        client = KazooClient(hosts="127.0.0.1:2181")
+        with pytest.raises(TypeError, match="Invalid type for 'path'"):
+            client.ensure_path_async(123)  # type: ignore[arg-type]

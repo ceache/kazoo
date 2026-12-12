@@ -6,10 +6,15 @@ import atexit
 import functools
 import logging
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, cast
+
+from kazoo.handlers import utils
 
 if TYPE_CHECKING:
-    from kazoo.interfaces import Event, Lockable, SpawnedFunc
+    import ssl
+    from types import ModuleType
+
+    from kazoo.interfaces import Event, Lockable, Socket, SpawnedFunc
     from kazoo.protocol.states import Callback
 
 log = logging.getLogger(__name__)
@@ -19,14 +24,15 @@ _STOP = object()
 
 
 class _SequentialHandlerBase:
-    """Lifecycle-only base class for sequential two-queue callback handlers.
+    """Shared base class for sequential two-queue callback handlers.
 
-    Subclasses provide ``queue_impl``, ``event_object()``, ``lock_object()``,
-    ``_spawn_worker()``, ``_join_worker()``, and ``_current_worker()``, and
-    may override ``yield_control()`` when cooperative yielding during
-    callback bursts is needed.
+    Subclasses provide ``_socket_module``, ``queue_impl``, ``event_object()``,
+    ``lock_object()``, ``spawn()``, and ``_current_worker()``, and may
+    override ``_spawn_worker()``, ``_join_worker()``, or ``yield_control()``
+    when backend-specific behavior is needed.
     """
 
+    _socket_module: ClassVar[ModuleType]
     queue_impl: Any
 
     def __init__(self) -> None:
@@ -61,6 +67,40 @@ class _SequentialHandlerBase:
 
     def yield_control(self) -> None:
         return
+
+    def getaddrinfo(
+        self,
+        host: str | bytes | None,
+        port: str | bytes | int | None,
+        family: int = 0,
+        type: int = 0,
+        proto: int = 0,
+        flags: int = 0,
+    ) -> list[Any]:
+        return cast(
+            "list[Any]",
+            self._socket_module.getaddrinfo(
+                host, port, family, type, proto, flags
+            ),
+        )
+
+    def create_connection(
+        self,
+        address: tuple[str, str | int],
+        timeout: float | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        server_hostname: str | None = None,
+    ) -> Socket:
+        return utils.create_tcp_connection(
+            self._socket_module,
+            address,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            server_hostname=server_hostname,
+        )
+
+    def create_socket_pair(self) -> tuple[Socket, Socket]:
+        return utils.create_socket_pair(self._socket_module)
 
     @property
     def running(self) -> bool:

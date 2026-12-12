@@ -26,7 +26,12 @@ from kazoo.exceptions import (
     SessionExpiredError,
     UnimplementedError,
 )
-from kazoo.protocol.connection import _CONNECTION_DROP
+from kazoo.protocol.session import _CONNECTION_DROP
+from kazoo.protocol.statemachine import (
+    AuthFailed,
+    Connected,
+    ExpiredSession,
+)
 from kazoo.protocol.states import (
     AddWatchMode,
     EventType,
@@ -38,7 +43,26 @@ from kazoo.protocol.states import (
 from kazoo.testing.common import _close_client
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from kazoo.client import KazooClient
+
+
+def _wait_until(
+    client: KazooClient,
+    predicate: Callable[[], bool],
+    timeout: float = 5.0,
+    interval: float = 0.01,
+) -> bool:
+    """Poll predicate until it holds or timeout; return its last value.
+
+    Sleeps with the client handler's sleep so that green handlers yield to
+    the hub and their callback workers get to run.
+    """
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        client.handler.sleep_func(interval)
+    return predicate()
 
 
 class TestClientTransitions:
@@ -338,8 +362,8 @@ class TestConnection:
             condition.set()
 
         client.add_listener(listener)
-        client._make_state_change(KazooState.CONNECTED)
-        condition.wait(3)
+        client._enqueue_state_change(KazooState.CONNECTED)
+        client._drain_state_changes()
         assert called[0] is False
 
     def test_no_connection(self, zkclient):
@@ -414,17 +438,17 @@ class TestConnection:
         client = zkensemble.get_client()
         client.stop()
 
-        write_sock = client._connection._write_sock
+        write_sock = client._connection._transport.write_sock
 
         # close the connection to free the socket
         client.close()
-        assert client._connection._write_sock is None
+        assert client._connection._transport.write_sock is None
 
         # sneak in and patch client to simulate race between a thread
         # calling stop(); close() and one running a command
-        oldstate = client._state
-        client._state = KeeperState.CONNECTED
-        client._connection._write_sock = write_sock
+        oldstate = client._state_machine.state
+        client._state_machine.state = Connected()
+        client._connection._transport.write_sock = write_sock
 
         try:
             # simulate call made after write socket is closed
@@ -432,15 +456,15 @@ class TestConnection:
                 client.exists("/")
 
             # simulate call made after write socket is set to None
-            client._connection._write_sock = None
+            client._connection._transport.write_sock = None
 
             with pytest.raises(ConnectionClosedError):
                 client.exists("/")
 
         finally:
             # reset for teardown
-            client._state = oldstate
-            client._connection._write_sock = None
+            client._state_machine.state = oldstate
+            client._connection._transport.write_sock = None
 
     def test_watch_trigger_expire(self, zkclient):
         client = zkclient
@@ -463,6 +487,27 @@ class TestClient:
         from kazoo.handlers.threading import SequentialThreadingHandler
 
         return SequentialThreadingHandler(*args)
+
+    def test_stopped_client_is_idle(self, zkclient):
+        """A stopped client leaves no active loop or selector watchers."""
+        client = zkclient
+        # Twice, so the second round covers a restarted client.
+        for _ in range(2):
+            client.stop()
+            assert not client._connection.has_active_routine
+            assert client._connection.connection_stopped.is_set()
+            assert not client.handler.running
+            sel = client._connection._transport.selector
+            if sel is not None:
+                assert len(sel.get_map()) == 0
+            if client.handler.name == "sequential_gevent_handler":
+                import gevent
+
+                hub = gevent.get_hub()
+                iter_before = hub.loop.iteration
+                client.handler.sleep_func(0.1)
+                assert hub.loop.iteration - iter_before < 50
+            client.start()
 
     def test_server_version_retries_fail(self, zkclient):
         client = zkclient
@@ -506,12 +551,15 @@ class TestClient:
 
     def test_create_on_broken_connection(self, zkclient):
         client = zkclient
+        # Stop zk_loop first so background reconnection cannot race between
+        # setting ExpiredSession and calling create().
+        client.stop()
 
-        client._state = KeeperState.EXPIRED_SESSION
+        client._state_machine.state = ExpiredSession()
         with pytest.raises(SessionExpiredError):
             client.create("/closedpath", b"bar")
 
-        client._state = KeeperState.AUTH_FAILED
+        client._state_machine.state = AuthFailed(error=AuthFailedError())
         with pytest.raises(AuthFailedError):
             client.create("/closedpath", b"bar")
 
@@ -1090,23 +1138,20 @@ class TestClient:
 
     def test_invalid_auth(self, zkclient):
         from kazoo.exceptions import AuthFailedError
-        from kazoo.protocol.states import KeeperState
+        from kazoo.protocol.statemachine import AuthFailed
 
         client = zkclient
         client.stop()
-        client._state = KeeperState.AUTH_FAILED
+        client._state_machine.state = AuthFailed(error=AuthFailedError())
 
         with pytest.raises(AuthFailedError):
             client.get("/")
 
     def test_client_state(self, zkclient):
-        from kazoo.protocol.states import KeeperState
 
         assert zkclient.client_state == KeeperState.CONNECTED
 
     def test_update_host_list(self, zkensemble):
-        from kazoo.protocol.states import KeeperState
-
         hosts = f"{zkensemble.zk_ip}:{zkensemble.zk1_port}"
         # create a client with only one server in its list
         client = zkensemble.get_client(hosts=hosts, handler=self._makeOne())
@@ -1203,7 +1248,7 @@ class TestClient:
 
             # submit a request, expecting it to be queued
             result = client.create_async(path)
-            assert len(client._queue) != 0
+            assert len(client._request_manager.queue) != 0
             assert result.ready() is False
             assert client.state == KazooState.SUSPENDED
 
@@ -1284,7 +1329,7 @@ class TestClient:
                 expire_session=True,
             )
 
-            assert len(client._queue) == 0
+            assert len(client._request_manager.queue) == 0
             with pytest.raises(SessionExpiredError):
                 result.get()
         finally:
@@ -1301,7 +1346,7 @@ class TestClient:
         client = zkclient
         client.add_watch("/a", callback, AddWatchMode.PERSISTENT)
         full_path = client.chroot + "/a"
-        assert len(client._persistent_watchers[full_path]) == 1
+        assert len(client._watcher_manager.persistent_watchers[full_path]) == 1
         client.create("/a")
         client.set("/a", b"new_data")
         # Persistent watch on /a monitors children of /a, firing CHILD on /a
@@ -1311,9 +1356,11 @@ class TestClient:
         client.remove_all_watches("/a", WatcherType.ANY)
         # Perform one more call that we don't expect to see
         client.create("/a")
-        # Wait in case the callback does arrive
-        time.sleep(3)
-        assert client._persistent_watchers[full_path] == set()
+        # Wait for the expected events, then a short grace in case the
+        # unexpected one does arrive
+        _wait_until(client, lambda: len(events) >= 5)
+        client.handler.sleep_func(0.2)
+        assert client._watcher_manager.persistent_watchers[full_path] == set()
         assert events == [
             dict(type=EventType.CREATED, path="/a"),
             dict(type=EventType.CHANGED, path="/a"),
@@ -1333,7 +1380,14 @@ class TestClient:
         client = zkclient
         client.add_watch("/a", callback, AddWatchMode.PERSISTENT_RECURSIVE)
         full_path = client.chroot + "/a"
-        assert len(client._persistent_recursive_watchers[full_path]) == 1
+        assert (
+            len(
+                client._watcher_manager.persistent_recursive_watchers[
+                    full_path
+                ]
+            )
+            == 1
+        )
         client.create("/a")
         client.create("/a/b")
         client.create("/a/b/c", value=b"1")
@@ -1345,9 +1399,14 @@ class TestClient:
         client.remove_all_watches("/a", WatcherType.ANY)
         # Perform one more call that we don't expect to see
         client.create("/a")
-        # Wait in case the callback does arrive
-        time.sleep(3)
-        assert client._persistent_recursive_watchers[full_path] == set()
+        # Wait for the expected events, then a short grace in case the
+        # unexpected one does arrive
+        _wait_until(client, lambda: len(events) >= 10)
+        client.handler.sleep_func(0.2)
+        assert (
+            client._watcher_manager.persistent_recursive_watchers[full_path]
+            == set()
+        )
         assert events == [
             dict(type=EventType.CREATED, path="/a"),
             dict(type=EventType.CREATED, path="/a/b"),
@@ -1374,7 +1433,14 @@ class TestClient:
         client = zkclient
         client.add_watch("/", callback, AddWatchMode.PERSISTENT_RECURSIVE)
         full_path = client.chroot or "/"
-        assert len(client._persistent_recursive_watchers[full_path]) == 1
+        assert (
+            len(
+                client._watcher_manager.persistent_recursive_watchers[
+                    full_path
+                ]
+            )
+            == 1
+        )
         client.create("/root_test")
         client.create("/root_test/sub")
         client.delete("/root_test", recursive=True)
@@ -1382,9 +1448,14 @@ class TestClient:
         client.remove_all_watches("/", WatcherType.ANY)
         # Perform one more call that we don't expect to see
         client.create("/root_test")
-        # Wait in case the callback does arrive
-        time.sleep(3)
-        assert client._persistent_recursive_watchers[full_path] == set()
+        # Wait for the expected events, then a short grace in case the
+        # unexpected one does arrive
+        _wait_until(client, lambda: len(events) >= 4)
+        client.handler.sleep_func(0.2)
+        assert (
+            client._watcher_manager.persistent_recursive_watchers[full_path]
+            == set()
+        )
         assert events == [
             dict(type=EventType.CREATED, path="/root_test"),
             dict(type=EventType.CREATED, path="/root_test/sub"),
@@ -1395,7 +1466,7 @@ class TestClient:
     @pytest.mark.zk_version(">=3.6")
     def test_remove_data_watch(self, zkclient):
         """Test that removing a data watch leaves a child watch in place."""
-        callback_event = threading.Event()
+        callback_event = zkclient.handler.event_object()
 
         def child_callback(event):
             callback_event.set()
@@ -1410,11 +1481,12 @@ class TestClient:
         client.remove_all_watches("/a", WatcherType.DATA)
         client.create("/a/b")
         callback_event.wait(30)
+        assert callback_event.is_set()
 
     @pytest.mark.zk_version(">=3.6")
     def test_remove_children_watch(self, zkclient):
         """Test that removing a children watch leaves a data watch in place."""
-        callback_event = threading.Event()
+        callback_event = zkclient.handler.event_object()
 
         def data_callback(event):
             callback_event.set()
@@ -1429,6 +1501,7 @@ class TestClient:
         client.remove_all_watches("/a", WatcherType.CHILDREN)
         client.set("/a", b"1")
         callback_event.wait(30)
+        assert callback_event.is_set()
 
     def test_invalid_add_watch_values(self, zkclient):
         def callback(event):
@@ -1481,9 +1554,10 @@ class TestClient:
 
         # Update /a_iso: persistent watch should fire, data watch should not
         client.set("/a_iso", b"v2")
-        time.sleep(1)
-
-        assert any(ev.type == EventType.CHANGED for ev in events)
+        assert _wait_until(
+            client,
+            lambda: any(ev.type == EventType.CHANGED for ev in events),
+        )
 
     @pytest.mark.zk_version(">=3.6")
     def test_persistent_watch_multiple_and_deduplicate(self, zkclient):
@@ -1504,7 +1578,7 @@ class TestClient:
         client.add_watch("/multi", cb1, AddWatchMode.PERSISTENT)
 
         client.create("/multi")
-        time.sleep(1)
+        _wait_until(client, lambda: bool(events_1) and bool(events_2))
 
         assert len(events_1) == 1
         assert len(events_2) == 1
@@ -1536,17 +1610,18 @@ class TestClient:
         )
 
         full_path = client.chroot + "/combo"
-        assert len(client._data_watchers[full_path]) == 1
-        assert len(client._child_watchers[full_path]) == 1
-        assert len(client._persistent_watchers[full_path]) == 1
-        assert len(client._persistent_recursive_watchers[full_path]) == 1
+        wm = client._watcher_manager
+        assert len(wm.data_watchers[full_path]) == 1
+        assert len(wm.child_watchers[full_path]) == 1
+        assert len(wm.persistent_watchers[full_path]) == 1
+        assert len(wm.persistent_recursive_watchers[full_path]) == 1
 
         client.remove_all_watches("/combo", WatcherType.ANY)
 
-        assert client._data_watchers[full_path] == set()
-        assert client._child_watchers[full_path] == set()
-        assert client._persistent_watchers[full_path] == set()
-        assert client._persistent_recursive_watchers[full_path] == set()
+        assert wm.data_watchers[full_path] == set()
+        assert wm.child_watchers[full_path] == set()
+        assert wm.persistent_watchers[full_path] == set()
+        assert wm.persistent_recursive_watchers[full_path] == set()
 
         # Mutate /combo and add children; none of the removed watches
         # should fire
@@ -1554,7 +1629,7 @@ class TestClient:
         client.create("/combo/child")
         client.delete("/combo/child")
         client.delete("/combo")
-        time.sleep(1)
+        client.handler.sleep_func(0.2)
 
         assert len(data_events) == 0
         assert len(child_events) == 0
@@ -1586,16 +1661,21 @@ class TestClient:
 
         # Create child under /hier/mid: both should receive CREATED
         client.create("/hier/mid/leaf", b"v1")
-        time.sleep(1)
 
-        assert any(
-            ev.path == "/hier/mid/leaf" and ev.type == EventType.CREATED
-            for ev in events_root
+        def saw_leaf_created(events):
+            return any(
+                ev.path == "/hier/mid/leaf" and ev.type == EventType.CREATED
+                for ev in events
+            )
+
+        _wait_until(
+            client,
+            lambda: (
+                saw_leaf_created(events_root) and saw_leaf_created(events_mid)
+            ),
         )
-        assert any(
-            ev.path == "/hier/mid/leaf" and ev.type == EventType.CREATED
-            for ev in events_mid
-        )
+        assert saw_leaf_created(events_root)
+        assert saw_leaf_created(events_mid)
 
         # Clean up
         client.remove_all_watches("/hier/mid", WatcherType.ANY)
@@ -1665,38 +1745,47 @@ class TestClient:
         client = zkclient
         nodepath = "/" + uuid.uuid4().hex
         childpath = nodepath + "/child"
-        event = client.handler.event_object()
         pers_events = []
         rec_events = []
 
         def pers_w(watch_event):
             pers_events.append(watch_event)
-            event.set()
 
         def rec_w(watch_event):
             rec_events.append(watch_event)
-            event.set()
+
+        def wait_events(
+            expected_pers: int, expected_rec: int, timeout: float = 5.0
+        ) -> None:
+            _wait_until(
+                client,
+                lambda: (
+                    len(pers_events) >= expected_pers
+                    and len(rec_events) >= expected_rec
+                ),
+                timeout,
+            )
+            assert len(pers_events) >= expected_pers, (
+                f"pers_events: want >={expected_pers}, got {len(pers_events)}"
+            )
+            assert len(rec_events) >= expected_rec, (
+                f"rec_events: want >={expected_rec}, got {len(rec_events)}"
+            )
 
         client.add_watch(nodepath, pers_w, AddWatchMode.PERSISTENT)
         client.add_watch(nodepath, rec_w, AddWatchMode.PERSISTENT_RECURSIVE)
 
         # 1. CREATED
         client.create(nodepath)
-        event.wait(5)
-        event.clear()
-        time.sleep(0.2)
-        assert len(pers_events) >= 1
+        wait_events(1, 1)
         assert pers_events[-1].type == EventType.CREATED
         assert pers_events[-1].zxid > -1
-        assert len(rec_events) >= 1
         assert rec_events[-1].type == EventType.CREATED
         assert rec_events[-1].zxid > -1
 
         # 2. CHANGED
         client.set(nodepath, b"data")
-        event.wait(5)
-        event.clear()
-        time.sleep(0.2)
+        wait_events(2, 2)
         assert pers_events[-1].type == EventType.CHANGED
         assert pers_events[-1].zxid > -1
         assert rec_events[-1].type == EventType.CHANGED
@@ -1704,9 +1793,7 @@ class TestClient:
 
         # 3. CHILD / CREATED on child
         client.create(childpath)
-        event.wait(5)
-        event.clear()
-        time.sleep(0.2)
+        wait_events(3, 3)
         assert pers_events[-1].type == EventType.CHILD
         assert pers_events[-1].zxid > -1
         assert rec_events[-1].path == childpath
@@ -1744,7 +1831,7 @@ class TestSSLClient:
         # wrapped SSL socket.
         assert client.use_ssl is True
         assert client.certfile and client.keyfile and client.ca
-        assert isinstance(client._connection._socket, ssl.SSLSocket)
+        assert isinstance(client._connection._transport.socket, ssl.SSLSocket)
 
         path = client.create("/1")
         assert path == "/1"
@@ -1761,7 +1848,7 @@ class TestSSLClient:
 
         # Verify that the client is connected via mutual TLS
         assert client.use_ssl is True
-        assert isinstance(client._connection._socket, ssl.SSLSocket)
+        assert isinstance(client._connection._transport.socket, ssl.SSLSocket)
 
         # 1. Test 4LW 'ruok' command over TLS:
         # Exercises client.command() -> create_connection() with peer_host

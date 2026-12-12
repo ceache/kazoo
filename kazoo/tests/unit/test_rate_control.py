@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -10,6 +10,7 @@ from kazoo.client import KazooClient
 from kazoo.exceptions import ConfigurationError, ConnectionLoss
 from kazoo.handlers.threading import SequentialThreadingHandler
 from kazoo.protocol.connection import ConnectionHandler
+from kazoo.protocol.statemachine import Connected
 from kazoo.protocol.states import KeeperState
 
 
@@ -51,12 +52,9 @@ class TestRateControl:
             handler=handler,
             concurrent_request_limit=1,
         )
-        client._state = KeeperState.CONNECTED
-        client._live.set()
+        client._state_machine.state = Connected()
 
-        mock_sock = Mock()
         mock_conn = Mock()
-        mock_conn._write_sock = mock_sock
         client._connection = mock_conn
 
         # Submit 10 requests rapidly
@@ -70,8 +68,10 @@ class TestRateControl:
 
         # Ensure all 10 calls were non-blocking (took negligible time)
         assert elapsed < 0.5
-        assert len(client._queue) == 10
-        assert mock_sock.send.call_count == 10
+        assert len(client._request_manager.queue) == 10
+        # Unconditional wakeup signals on every enqueue to prevent
+        # lost-wakeup races
+        assert mock_conn.wake.call_count == 10
 
     def test_completion_worker_chained_requests_no_deadlock(self) -> None:
         handler = SequentialThreadingHandler()
@@ -82,12 +82,11 @@ class TestRateControl:
                 handler=handler,
                 concurrent_request_limit=1,
             )
-            client._state = KeeperState.CONNECTED
-            client._live.set()
+            client._state_machine.state = Connected()
 
             mock_sock = Mock()
             mock_conn = Mock()
-            mock_conn._write_sock = mock_sock
+            mock_conn._transport.write_sock = mock_sock
             client._connection = mock_conn
 
             res1 = handler.async_result()
@@ -114,7 +113,7 @@ class TestRateControl:
             assert callback_done.wait(timeout=2.0), (
                 "Completion worker deadlocked on chained requests"
             )
-            assert len(client._queue) == 3
+            assert len(client._request_manager.queue) == 3
         finally:
             handler.stop()
 
@@ -131,15 +130,19 @@ class TestRateControl:
         res_queued1 = handler.async_result()
         res_queued2 = handler.async_result()
 
-        client._pending.append((DummyRequest("p1"), res_pending1, 1))
-        client._pending.append((DummyRequest("p2"), res_pending2, 2))
-        client._queue.append((DummyRequest("q1"), res_queued1))
-        client._queue.append((DummyRequest("q2"), res_queued2))
+        client._request_manager.pending.append(
+            (DummyRequest("p1"), res_pending1, 1)
+        )
+        client._request_manager.pending.append(
+            (DummyRequest("p2"), res_pending2, 2)
+        )
+        client._request_manager.queue.append((DummyRequest("q1"), res_queued1))
+        client._request_manager.queue.append((DummyRequest("q2"), res_queued2))
 
-        client._notify_pending(KeeperState.CONNECTING)
+        client._request_manager.fail_all(KeeperState.CONNECTING)
 
-        assert len(client._pending) == 0
-        assert len(client._queue) == 0
+        assert len(client._request_manager.pending) == 0
+        assert len(client._request_manager.queue) == 0
 
         for res in [res_pending1, res_pending2, res_queued1, res_queued2]:
             assert res.ready()
@@ -153,65 +156,69 @@ class TestRateControl:
             handler=handler,
             concurrent_request_limit=2,
         )
-        conn = ConnectionHandler(client, client.retry)
+        client._state_machine.state = Connected()
+        conn = ConnectionHandler(client, client._conn_retry)
 
         # Mock read_sock and write_sock
         mock_read_sock = Mock()
-        conn._read_sock = mock_read_sock
-        conn._submit = Mock()  # type: ignore[method-assign]
-        conn._xid = 0
+        conn._transport.read_sock = mock_read_sock
+        conn._requests.xid = 0
 
         # Queue 5 requests
         results = []
         for i in range(5):
             res = handler.async_result()
-            client._queue.append((DummyRequest(f"req_{i}"), res))
+            client._request_manager.queue.append(
+                (DummyRequest(f"req_{i}"), res)
+            )
             results.append(res)
 
         # Helper to check if can_send
         def can_send() -> bool:
             limit = client.concurrent_request_limit
-            return limit is None or len(client._pending) < limit
+            return (
+                limit is None or len(client._request_manager.pending) < limit
+            )
 
-        # Tick 1: send request 0
-        assert can_send()
-        conn._send_request(10.0, 10.0)
-        assert len(client._pending) == 1
-        assert len(client._queue) == 4
+        with patch.object(ConnectionHandler, "_write"):
+            # Tick 1: send requests up to limit=2
+            assert can_send()
+            conn._send_request(10.0)
+            assert len(client._request_manager.pending) == 2
+            assert len(client._request_manager.queue) == 3
 
-        # Tick 2: send request 1
-        assert can_send()
-        conn._send_request(10.0, 10.0)
-        assert len(client._pending) == 2
-        assert len(client._queue) == 3
+            # Limit reached! can_send must be False
+            assert not can_send()
 
-        # Tick 3: limit reached! can_send must be False
-        assert not can_send()
+            # Response arrives for request 0
+            req, async_obj, xid = client._request_manager.pending.popleft()
+            async_obj.set("resp_0")
+            assert len(client._request_manager.pending) == 1
 
-        # Response arrives for request 0
-        req, async_obj, xid = client._pending.popleft()
-        async_obj.set("resp_0")
-        assert len(client._pending) == 1
+            # Now can_send is True again!
+            assert can_send()
 
-        # Now can_send is True again!
-        assert can_send()
+            # Tick 2: send request 2 up to limit=2
+            conn._send_request(10.0)
+            assert len(client._request_manager.pending) == 2
+            assert len(client._request_manager.queue) == 2
+            assert not can_send()
 
-        # Tick 4: send request 2
-        conn._send_request(10.0, 10.0)
-        assert len(client._pending) == 2
-        assert len(client._queue) == 2
-        assert not can_send()
+            # Complete remaining requests
+            while (
+                client._request_manager.pending
+                or client._request_manager.queue
+            ):
+                if can_send() and client._request_manager.queue:
+                    conn._send_request(10.0)
+                elif client._request_manager.pending:
+                    req, async_obj, xid = (
+                        client._request_manager.pending.popleft()
+                    )
+                    async_obj.set(f"resp_{xid}")
 
-        # Complete remaining requests
-        while client._pending or client._queue:
-            if can_send() and client._queue:
-                conn._send_request(10.0, 10.0)
-            elif client._pending:
-                req, async_obj, xid = client._pending.popleft()
-                async_obj.set(f"resp_{xid}")
-
-        assert len(client._pending) == 0
-        assert len(client._queue) == 0
+        assert len(client._request_manager.pending) == 0
+        assert len(client._request_manager.queue) == 0
         for res in results:
             assert res.ready()
 
@@ -228,12 +235,11 @@ class TestRateControl:
                 handler=handler,
                 concurrent_request_limit=1,
             )
-            client._state = KeeperState.CONNECTED
-            client._live.set()
+            client._state_machine.state = Connected()
 
             mock_sock = Mock()
             mock_conn = Mock()
-            mock_conn._write_sock = mock_sock
+            mock_conn._transport.write_sock = mock_sock
             client._connection = mock_conn
 
             cache = TreeCache(client, "/test")
@@ -249,19 +255,22 @@ class TestRateControl:
                 # Trigger on_reconnected, which walks all nodes
                 cache._in_background(root.on_reconnected)
 
-                # Wait briefly for all requests to be enqueued in client._queue
+                # Wait briefly for all requests to be enqueued
                 deadline = time.monotonic() + 2.0
-                while len(client._queue) < 12 and time.monotonic() < deadline:
+                while (
+                    len(client._request_manager.queue) < 12
+                    and time.monotonic() < deadline
+                ):
                     time.sleep(0.01)
 
                 # 6 nodes total (root + 5 children),
                 # each calls get and get_children = 12 requests
-                assert len(client._queue) == 12
+                assert len(client._request_manager.queue) == 12
 
                 # Now simulate the server responding to each request
                 dummy_stat = ZnodeStat(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-                while client._queue:
-                    req, async_obj = client._queue.popleft()
+                while client._request_manager.queue:
+                    req, async_obj = client._request_manager.queue.popleft()
                     is_get_children = (
                         "get_children" in getattr(req, "name", "")
                         or "children" in str(type(req)).lower()

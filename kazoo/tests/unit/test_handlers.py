@@ -4,6 +4,7 @@ import atexit
 import logging
 import os
 import queue
+import selectors
 import sys
 import threading
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
+from kazoo.exceptions import KazooTimeoutError
 from kazoo.handlers import utils
 from kazoo.protocol.states import Callback
 
@@ -211,22 +213,17 @@ class TestSequentialHandlers:
         assert not hasattr(ar, "__dict__")
         assert ar._callbacks is None
 
-    def test_blocking_get_timeout_raises_timeout(
+    def test_blocking_get_timeout_raises_kazoo_timeout(
         self, handler_spec: _HandlerSpec
     ) -> None:
         h = handler_spec.handler
         h.start()
         ar = h.async_result()
-        timeout_exc: type[BaseException] = h.timeout_exception
-        if handler_spec.kind == "gevent":
-            import gevent
-
-            timeout_exc = gevent.Timeout
-        with pytest.raises(timeout_exc):
+        with pytest.raises(KazooTimeoutError):
             ar.get(timeout=0.01)
-        with pytest.raises(timeout_exc):
+        with pytest.raises(KazooTimeoutError):
             ar.get(block=False)
-        with pytest.raises(timeout_exc):
+        with pytest.raises(KazooTimeoutError):
             ar.get_nowait()
 
     def test_start_stop_and_double_start_stop(
@@ -433,34 +430,21 @@ class TestSequentialHandlers:
         with pytest.raises(OSError, match="Failed"):
             ar_err.get()
 
-    def test_get_with_no_block_and_wait(
+    def test_get_with_no_block_and_wait_bool(
         self, handler_spec: _HandlerSpec
     ) -> None:
         h = handler_spec.handler
         h.start()
         ar = h.async_result()
-        timeout_exc: type[BaseException] = h.timeout_exception
-        if handler_spec.kind == "gevent":
-            import gevent
 
-            timeout_exc = gevent.Timeout
-
-        if handler_spec.kind != "gevent":
-            assert ar.wait(0.01) is False
-        else:
-            ar.wait(0.01)
-            assert ar.ready() is False
-        with pytest.raises(timeout_exc):
+        assert ar.wait(0.01) is False
+        with pytest.raises(KazooTimeoutError):
             ar.get(block=False)
-        with pytest.raises(timeout_exc):
+        with pytest.raises(KazooTimeoutError):
             ar.get_nowait()
 
         ar.set(1)
-        if handler_spec.kind != "gevent":
-            assert ar.wait(0.01) is True
-        else:
-            ar.wait(0.01)
-            assert ar.ready() is True
+        assert ar.wait(0.01) is True
         assert ar.get() == 1
         assert ar.get_nowait() == 1
 
@@ -1091,11 +1075,13 @@ class TestSequentialHandlers:
             os.dup2(s_a.fileno(), high_fd)
             duped = True
             h.start()
-            assert h.select([high_fd], [], [], 0) == ([], [], [])
-            s_b.send(b"x")
-            rlist, _, _ = h.select([high_fd], [], [], 1.0)
-            assert list(rlist) == [high_fd]
-            assert os.read(high_fd, 1) == b"x"
+            with h.create_selector() as sel:
+                sel.register(high_fd, selectors.EVENT_READ)
+                assert sel.select(0) == []
+                s_b.send(b"x")
+                ready = sel.select(1.0)
+                assert len(ready) == 1
+                assert os.read(high_fd, 1) == b"x"
         finally:
             h.stop()
             if duped:

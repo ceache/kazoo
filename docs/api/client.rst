@@ -16,8 +16,9 @@ Public API
 
         .. attribute:: handler
 
-            The :class:`~kazoo.interfaces.IHandler` strategy used by this
-            client. Gives access to appropriate synchronization objects.
+            The handler this client runs on, as passed in ``handler=`` (a
+            :class:`~kazoo.handlers.threading.SequentialThreadingHandler` by
+            default). Its methods and attributes are internal.
 
         .. method:: retry(func, *args, **kwargs)
 
@@ -27,7 +28,7 @@ Public API
 
         .. attribute:: state
 
-            A :class:`~kazoo.protocol.states.KazooState` attribute indicating
+            A :class:`~kazoo.client.KazooState` attribute indicating
             the current higher-level connection state.
 
             .. note::
@@ -54,3 +55,25 @@ Public API
     .. autoclass:: TransactionRequest
         :members:
         :member-order: bysource
+
+Client Types
+++++++++++++
+
+The client takes and returns these types. Import them from
+:mod:`kazoo.client`.
+
+    .. autoclass:: KazooState
+
+    .. autoclass:: KeeperState
+
+    .. autoclass:: EventType
+
+    .. autoclass:: WatchedEvent
+
+    .. autoclass:: ZnodeStat
+
+    .. autoclass:: AddWatchMode
+
+    .. autoclass:: WatcherType
+
+    .. autoclass:: SASLConfig

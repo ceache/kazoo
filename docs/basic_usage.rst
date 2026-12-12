@@ -80,7 +80,7 @@ deal with connection interruptions or a Zookeeper session loss.
 Understanding Kazoo States
 --------------------------
 
-The :class:`~kazoo.protocol.states.KazooState` object represents several states
+The :class:`~kazoo.client.KazooState` object represents several states
 the client transitions through. The current state of the client can always be
 determined by viewing the :attr:`~kazoo.client.KazooClient.state` property. The
 possible states are:
@@ -158,7 +158,7 @@ to scan for other nodes that are read-write.
     zk = KazooClient(hosts='127.0.0.1:2181', read_only=True)
     zk.start()
 
-A new attribute on :class:`~kazoo.protocol.states.KeeperState` has been
+A new attribute on :class:`~kazoo.client.KeeperState` has been
 added, `CONNECTED_RO`. The connection states above are still valid,
 however upon `CONNECTED`, you will need to check the clients non-
 simplified state to see if the connection is `CONNECTED_RO`. For
@@ -229,7 +229,7 @@ Methods:
 :meth:`~kazoo.client.KazooClient.exists` checks to see if a node exists.
 
 :meth:`~kazoo.client.KazooClient.get` fetches the data of the node along with
-detailed node information in a :class:`~kazoo.protocol.states.ZnodeStat`
+detailed node information in a :class:`~kazoo.client.ZnodeStat`
 structure.
 
 :meth:`~kazoo.client.KazooClient.get_children` gets a list of the children of
@@ -394,7 +394,7 @@ passed to one of these methods:
 A watch function passed to :meth:`~kazoo.client.KazooClient.get` or
 :meth:`~kazoo.client.KazooClient.exists` will be called when the data on the
 node changes or the node itself is deleted. It will be passed a
-:class:`~kazoo.protocol.states.WatchedEvent` instance.
+:class:`~kazoo.client.WatchedEvent` instance.
 
 .. code-block:: python
 
@@ -407,7 +407,7 @@ node changes or the node itself is deleted. It will be passed a
 Kazoo includes a higher level API that watches for data and children
 modifications that's easier to use as it doesn't require re-setting the watch
 every time the event is triggered. It also passes in the data and
-:class:`~kazoo.protocol.states.ZnodeStat` when watching a node or the list of
+:class:`~kazoo.client.ZnodeStat` when watching a node or the list of
 children when watching a nodes children. Watch functions registered with this
 API will be called immediately and every time there's a change, or until the
 function returns False. If `allow_session_lost` is set to `True`, then the

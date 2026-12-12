@@ -3,34 +3,29 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import gevent
 import gevent.event
 import gevent.hub
 import gevent.queue
 import gevent.selectors
+import gevent.ssl
 import gevent.thread
 import greenlet
 from gevent import socket
 from gevent.lock import RLock
 
+from kazoo.exceptions import KazooTimeoutError
 from kazoo.handlers import utils
 from kazoo.handlers._base import _SequentialHandlerBase
-from kazoo.handlers.utils import selector_select
+from kazoo.interfaces import IHandler
 
 if TYPE_CHECKING:
-    from kazoo.interfaces import (
-        Event,
-        FdLike,
-        Lockable,
-        ReentrantLock,
-        Socket,
-        SpawnedFunc,
-    )
+    import selectors
 
-_using_libevent = gevent.__version__.startswith("0.")
+    from kazoo.interfaces import Event, Lockable, ReentrantLock, SpawnedFunc
 
 log = logging.getLogger(__name__)
 
@@ -63,8 +58,9 @@ def _is_gevent_waiter(callback: Any) -> bool:
 
 
 class AsyncResult(gevent.event.AsyncResult):  # type: ignore[type-arg]
-    """Gevent AsyncResult dispatching :meth:`rawlink` callbacks through the
-    handler's completion queue."""
+    """Gevent AsyncResult raising :exc:`~kazoo.exceptions.KazooTimeoutError`
+    on timeout, returning a ``bool`` from :meth:`wait`, and dispatching
+    :meth:`rawlink` callbacks through the handler's completion queue."""
 
     __slots__ = ("_handler", "_callbacks")
 
@@ -72,6 +68,20 @@ class AsyncResult(gevent.event.AsyncResult):  # type: ignore[type-arg]
         super().__init__()
         self._handler = handler
         self._callbacks: list[Callable[[Any], Any]] | None = None
+
+    def wait(self, timeout: float | None = None) -> bool:
+        super().wait(timeout)
+        return bool(self.ready())
+
+    def get(self, block: bool = True, timeout: float | None = None) -> Any:
+        if block and not self.ready():
+            self.wait(timeout)
+        if not self.ready():
+            raise KazooTimeoutError()
+        return super().get(block=False)
+
+    def get_nowait(self) -> Any:
+        return self.get(block=False)
 
     def _flush_callbacks(self) -> None:
         callbacks = self._callbacks
@@ -120,7 +130,7 @@ class AsyncResult(gevent.event.AsyncResult):  # type: ignore[type-arg]
         utils.dispatch_async_callbacks(self._handler, self, callbacks)
 
 
-class SequentialGeventHandler(_SequentialHandlerBase):
+class SequentialGeventHandler(_SequentialHandlerBase, IHandler):
     """Gevent handler for sequentially executing callbacks.
 
     This handler executes callbacks in a sequential manner. A queue is
@@ -150,45 +160,24 @@ class SequentialGeventHandler(_SequentialHandlerBase):
     """
 
     name = "sequential_gevent_handler"
+    _socket_module: ClassVar[Any] = socket
     queue_impl = gevent.queue.Queue
-    queue_empty = gevent.queue.Empty
     sleep_func = staticmethod(gevent.sleep)
+    ssl_context_cls = gevent.ssl.SSLContext
 
     def __init__(self) -> None:
         """Create a :class:`SequentialGeventHandler` instance"""
         super().__init__()
 
-    class timeout_exception(gevent.Timeout):
-        def __init__(self, msg: Any = None):
-            gevent.Timeout.__init__(self, exception=msg)
-
     def _current_worker(self) -> Any:
         return gevent.getcurrent()
+
+    def create_selector(self) -> selectors.BaseSelector:
+        return gevent.selectors.DefaultSelector()
 
     def yield_control(self) -> None:
         """Yield to the gevent hub so sibling greenlets can make progress."""
         gevent.sleep(0)
-
-    def select(
-        self, *args: Any, **kwargs: Any
-    ) -> tuple[Iterable[FdLike], Iterable[FdLike], Iterable[FdLike]]:
-        # FIXME use the correct arguments, not *args, *kwargs
-        return selector_select(
-            # Likely a bug in mypy (see
-            # https://github.com/python/mypy/issues/6799)
-            *args,
-            selectors_module=gevent.selectors,
-            **kwargs,  # type: ignore[misc]
-        )
-
-    def socket(self) -> Socket:
-        return utils.create_tcp_socket(socket)
-
-    def create_connection(self, *args: Any, **kwargs: Any) -> Socket:
-        return utils.create_tcp_connection(socket, *args, **kwargs)
-
-    def create_socket_pair(self) -> tuple[Socket, Socket]:
-        return utils.create_socket_pair(socket)
 
     def event_object(self) -> Event:
         """Create an appropriate Event object"""

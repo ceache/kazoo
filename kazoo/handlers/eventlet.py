@@ -2,48 +2,29 @@
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import Callable, Generator
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import eventlet
 from eventlet import queue as green_queue
 from eventlet.green import selectors as green_selectors
 from eventlet.green import socket as green_socket
+from eventlet.green import ssl as green_ssl
 from eventlet.green import threading as green_threading
 
 from kazoo.handlers import utils
 from kazoo.handlers._base import _SequentialHandlerBase
-from kazoo.handlers.utils import selector_select
+from kazoo.interfaces import IHandler
 
 if TYPE_CHECKING:
+    import selectors
+
     from kazoo.interfaces import (
         Event,
-        FdLike,
-        IHandler,
         Lockable,
         ReentrantLock,
-        Socket,
         SpawnedFunc,
     )
-
-
-@contextlib.contextmanager
-def _yield_before_after() -> Generator[None, None, None]:
-    # Yield to any other co-routines...
-    #
-    # See: http://eventlet.net/doc/modules/greenthread.html
-    # for how this zero sleep is really a cooperative yield to other potential
-    # co-routines...
-    eventlet.sleep(0)  # type: ignore[no-untyped-call]
-    try:
-        yield
-    finally:
-        eventlet.sleep(0)  # type: ignore[no-untyped-call]
-
-
-class TimeoutError(Exception):
-    pass
 
 
 def _create_condition() -> Any:
@@ -58,15 +39,10 @@ class AsyncResult(utils.AsyncResult):
     __slots__ = ()
 
     def __init__(self, handler: IHandler) -> None:
-        super().__init__(
-            handler,
-            _create_condition,
-            TimeoutError,
-        )
+        super().__init__(handler, _create_condition)
 
 
-# FIXME This should inherit from IHandler
-class SequentialEventletHandler(_SequentialHandlerBase):
+class SequentialEventletHandler(_SequentialHandlerBase, IHandler):
     """Eventlet handler for sequentially executing callbacks.
 
     This handler executes callbacks in a sequential manner. A queue is
@@ -96,10 +72,10 @@ class SequentialEventletHandler(_SequentialHandlerBase):
     """
 
     name = "sequential_eventlet_handler"
+    _socket_module: ClassVar[Any] = green_socket
     queue_impl = green_queue.LightQueue
-    queue_empty = green_queue.Empty
     sleep_func = staticmethod(eventlet.sleep)
-    timeout_exception = TimeoutError
+    ssl_context_cls = green_ssl.GreenSSLContext
 
     def __init__(self) -> None:
         """Create a :class:`SequentialEventletHandler` instance"""
@@ -123,16 +99,6 @@ class SequentialEventletHandler(_SequentialHandlerBase):
     def _current_worker(self) -> Any:
         return eventlet.getcurrent()
 
-    def yield_control(self) -> None:
-        """Yield to the eventlet hub so sibling greenlets can make progress."""
-        eventlet.sleep(0)  # type: ignore[no-untyped-call]
-
-    def socket(self) -> Socket:
-        return utils.create_tcp_socket(green_socket)
-
-    def create_socket_pair(self) -> tuple[Socket, Socket]:
-        return utils.create_socket_pair(green_socket)
-
     def event_object(self) -> Event:
         return cast(
             "Event",
@@ -151,25 +117,17 @@ class SequentialEventletHandler(_SequentialHandlerBase):
             green_threading.RLock(),  # type: ignore[attr-defined]
         )
 
-    # FIXME fix parameters
-    def create_connection(self, *args: Any, **kwargs: Any) -> Socket:
-        return utils.create_tcp_connection(green_socket, *args, **kwargs)
+    def create_selector(self) -> selectors.BaseSelector:
+        return cast(
+            "selectors.BaseSelector", green_selectors.DefaultSelector()
+        )
 
-    # FIXME fix parameters
-    def select(
-        self, *args: Any, **kwargs: Any
-    ) -> tuple[list[FdLike], list[FdLike], list[FdLike]]:
-        with _yield_before_after():
-            # Following appears to be a bug in mypy (see
-            # https://github.com/python/mypy/issues/6799)
-            return selector_select(
-                *args,
-                selectors_module=green_selectors,  # type: ignore[misc]
-                **kwargs,
-            )
+    def yield_control(self) -> None:
+        """Yield to the eventlet hub so sibling greenlets can make progress."""
+        eventlet.sleep(0)  # type: ignore[no-untyped-call]
 
     def async_result(self) -> AsyncResult:
-        return AsyncResult(self)  # type: ignore[arg-type]
+        return AsyncResult(self)
 
     def spawn(
         self, func: SpawnedFunc, *args: Any, **kwargs: Any

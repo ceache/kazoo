@@ -124,12 +124,13 @@ class TestKazooTreeCache:
 
         # watchers inside tree cache should be here
         root_path = zkclient.chroot + self._path
-        assert len(zkclient._data_watchers[root_path + "/foo"]) == 2
-        assert len(zkclient._data_watchers[root_path + "/foo/bar"]) == 1
-        assert len(zkclient._data_watchers[root_path + "/foo/bar/baz"]) == 1
-        assert len(zkclient._child_watchers[root_path + "/foo"]) == 2
-        assert len(zkclient._child_watchers[root_path + "/foo/bar"]) == 1
-        assert len(zkclient._child_watchers[root_path + "/foo/bar/baz"]) == 1
+        wm = zkclient._watcher_manager
+        assert len(wm.data_watchers[root_path + "/foo"]) == 2
+        assert len(wm.data_watchers[root_path + "/foo/bar"]) == 1
+        assert len(wm.data_watchers[root_path + "/foo/bar/baz"]) == 1
+        assert len(wm.child_watchers[root_path + "/foo"]) == 2
+        assert len(wm.child_watchers[root_path + "/foo/bar"]) == 1
+        assert len(wm.child_watchers[root_path + "/foo/bar/baz"]) == 1
 
         self.cache.close()
 
@@ -145,21 +146,19 @@ class TestKazooTreeCache:
         assert self.cache._root._state != TreeNode.STATE_DEAD
 
         # watchers should be reset
-        assert len(zkclient._data_watchers[root_path + "/foo"]) == 1
-        assert len(zkclient._data_watchers[root_path + "/foo/bar"]) == 0
-        assert len(zkclient._data_watchers[root_path + "/foo/bar/baz"]) == 0
-        assert len(zkclient._child_watchers[root_path + "/foo"]) == 1
-        assert len(zkclient._child_watchers[root_path + "/foo/bar"]) == 0
-        assert len(zkclient._child_watchers[root_path + "/foo/bar/baz"]) == 0
+        assert len(wm.data_watchers[root_path + "/foo"]) == 1
+        assert len(wm.data_watchers[root_path + "/foo/bar"]) == 0
+        assert len(wm.data_watchers[root_path + "/foo/bar/baz"]) == 0
+        assert len(wm.child_watchers[root_path + "/foo"]) == 1
+        assert len(wm.child_watchers[root_path + "/foo/bar"]) == 0
+        assert len(wm.child_watchers[root_path + "/foo/bar/baz"]) == 0
 
         # outside watchers should not be deleted
-        assert (
-            list(zkclient._data_watchers[root_path + "/foo"])[0]
-            == stub_data_watcher
+        assert list(wm.data_watchers[root_path + "/foo"])[0] == (
+            stub_data_watcher
         )
-        assert (
-            list(zkclient._child_watchers[root_path + "/foo"])[0]
-            == stub_child_watcher
+        assert list(wm.child_watchers[root_path + "/foo"])[0] == (
+            stub_child_watcher
         )
 
         # should not be any leaked memory (tree node) here
@@ -184,12 +183,13 @@ class TestKazooTreeCache:
 
         # watchers should be reset
         root_path = zkclient.chroot + self._path
-        assert zkclient._data_watchers[root_path + "/foo"] == set()
-        assert zkclient._data_watchers[root_path + "/foo/bar"] == set()
-        assert zkclient._data_watchers[root_path + "/foo/bar/baz"] == set()
-        assert zkclient._child_watchers[root_path + "/foo"] == set()
-        assert zkclient._child_watchers[root_path + "/foo/bar"] == set()
-        assert zkclient._child_watchers[root_path + "/foo/bar/baz"] == set()
+        wm = zkclient._watcher_manager
+        assert wm.data_watchers[root_path + "/foo"] == set()
+        assert wm.data_watchers[root_path + "/foo/bar"] == set()
+        assert wm.data_watchers[root_path + "/foo/bar/baz"] == set()
+        assert wm.child_watchers[root_path + "/foo"] == set()
+        assert wm.child_watchers[root_path + "/foo/bar"] == set()
+        assert wm.child_watchers[root_path + "/foo/bar/baz"] == set()
 
         # should not be any leaked memory (tree node) here
         assert self._count_tree_node(zkclient) == 1

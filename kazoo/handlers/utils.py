@@ -2,41 +2,33 @@
 
 from __future__ import annotations
 
-import errno
 import functools
 import logging
-import select
-import selectors
-import ssl
 import time
-from collections import defaultdict
-from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from collections.abc import Callable
+from enum import Enum, auto
+from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeVar, cast
 
-from typing_extensions import ParamSpec
-
-from kazoo.interfaces import FdLike, IAsyncResult
+from kazoo.exceptions import KazooTimeoutError
+from kazoo.interfaces import IAsyncResult
 
 if TYPE_CHECKING:
+    import ssl
     from types import ModuleType
 
     from kazoo.interfaces import Socket
 
-HAS_FNCTL = True
-try:
-    import fcntl
-except ImportError:  # pragma: nocover
-    HAS_FNCTL = False
-
 
 log = logging.getLogger(__name__)
 
-# sentinel objects
-# Note: This needs to be a unique object that is not None, as None is used to
-# indicate a successful result in AsyncResult.
-# This should probably be an Enum, it would certainly be cleaner, but don't
-# want to change the code too much.
-_NONE = object()
+
+class _Unset(Enum):
+    """Sentinel distinguishing an unsettled AsyncResult from a None value."""
+
+    UNSET = auto()
+
+
+_UNSET: Literal[_Unset.UNSET] = _Unset.UNSET
 
 CallbackFunc = Callable[..., Any]
 
@@ -73,27 +65,28 @@ class AsyncResult(IAsyncResult):
         "_exception",
         "_condition",
         "_callbacks",
-        "_timeout_factory",
-        "value",
+        "_value",
     )
 
     def __init__(
         self,
         handler: Any,
         condition_factory: Callable[[], Any],
-        timeout_factory: Callable[[], Any],
     ) -> None:
         self._handler = handler
-        self._exception: object | Exception | None = _NONE
+        self._exception: Exception | Literal[_Unset.UNSET] | None = _UNSET
         self._condition = condition_factory()
         self._callbacks: list[CallbackFunc] | None = None
-        self._timeout_factory = timeout_factory
-        self.value: Any = None
+        self._value: Any = None
+
+    @property
+    def value(self) -> Any:
+        return self._value
 
     def ready(self) -> bool:
         """Return true if and only if it holds a value or an
         exception"""
-        return self._exception is not _NONE
+        return self._exception is not _UNSET
 
     def successful(self) -> bool:
         """Return true if and only if it is ready and holds a value"""
@@ -101,22 +94,22 @@ class AsyncResult(IAsyncResult):
 
     @property
     def exception(self) -> Exception | None:
-        if self._exception is not _NONE:
-            return self._exception  # type: ignore[return-value]
+        if self._exception is not _UNSET:
+            return self._exception
         return None
 
     def _settle(
         self, value: Any, exception: Exception | None, method_name: str
     ) -> None:
         with self._condition:
-            if self._exception is not _NONE:
+            if self._exception is not _UNSET:
                 log.debug(
                     "AsyncResult already settled; ignoring %s()",
                     method_name,
                 )
                 return
             if exception is None:
-                self.value = value
+                self._value = value
             self._exception = exception
             callbacks = self._callbacks
             self._callbacks = None
@@ -135,37 +128,38 @@ class AsyncResult(IAsyncResult):
     def get(self, block: bool = True, timeout: float | None = None) -> Any:
         """Return the stored value or raise the exception.
 
-        If there is no value raises TimeoutError.
+        If there is no value raises :exc:`~kazoo.exceptions.KazooTimeoutError`.
 
         """
         exc = self._exception
-        if exc is _NONE:
+        if exc is _UNSET:
             with self._condition:
-                if self._exception is _NONE and block:
+                if self._exception is _UNSET and block:
                     self._condition.wait(timeout)
                 exc = self._exception
-        if exc is _NONE:
-            raise self._timeout_factory()
+        if exc is _UNSET:
+            raise KazooTimeoutError()
         if exc is None:
-            return self.value
-        raise exc  # type: ignore[misc]
+            return self._value
+        raise exc
 
     def get_nowait(self) -> Any:
         """Return the value or raise the exception without blocking.
 
-        If nothing is available, raises TimeoutError
+        If nothing is available, raises
+        :exc:`~kazoo.exceptions.KazooTimeoutError`.
 
         """
         return self.get(block=False)
 
     def wait(self, timeout: float | None = None) -> bool:
         """Block until the instance is ready."""
-        if self._exception is not _NONE:
+        if self._exception is not _UNSET:
             return True
         with self._condition:
-            if self._exception is _NONE:
+            if self._exception is _UNSET:
                 self._condition.wait(timeout)
-            return self._exception is not _NONE
+            return self._exception is not _UNSET
 
     def rawlink(self, callback: CallbackFunc) -> None:
         """Register a callback to call when a value or an exception is
@@ -194,135 +188,30 @@ class AsyncResult(IAsyncResult):
                 self._callbacks.remove(callback)
 
     def _do_callbacks(self, callbacks: list[CallbackFunc]) -> None:
-        """Execute the callbacks that were registered by :meth:`rawlink`.
-        If the handler is in running state this method only schedules
-        the calls to be performed by the handler. If it's stopped,
-        the callbacks are called right away."""
         dispatch_async_callbacks(self._handler, self, callbacks)
-
-
-def _set_fd_cloexec(fd: Socket) -> None:
-    flags = fcntl.fcntl(fd, fcntl.F_GETFD)
-    fcntl.fcntl(fd, fcntl.F_SETFD, flags | fcntl.FD_CLOEXEC)
 
 
 def _set_default_tcpsock_options(module: ModuleType, sock: Socket) -> None:
     sock.setsockopt(module.IPPROTO_TCP, module.TCP_NODELAY, 1)
-    if HAS_FNCTL:
-        _set_fd_cloexec(sock)
 
 
-def create_socket_pair(
-    module: ModuleType, port: int = 0
-) -> tuple[Socket, Socket]:
-    """Create socket pair.
-
-    If socket.socketpair isn't available, we emulate it.
-    """
-    # See if socketpair() is available.
-    have_socketpair = hasattr(module, "socketpair")
-    if have_socketpair:
-        client_sock, srv_sock = module.socketpair()
-        return client_sock, srv_sock
-
-    # Create a non-blocking temporary server socket
-    temp_srv_sock = module.socket()
-    temp_srv_sock.setblocking(False)
-    temp_srv_sock.bind(("", port))
-    port = temp_srv_sock.getsockname()[1]
-    temp_srv_sock.listen(1)
-
-    # Create non-blocking client socket
-    client_sock = module.socket()
-    client_sock.setblocking(False)
-    try:
-        client_sock.connect(("localhost", port))
-    except module.error as err:
-        # EWOULDBLOCK is not an error, as the socket is non-blocking
-        if err.errno != errno.EWOULDBLOCK:
-            raise
-
-    # Use select to wait for connect() to succeed.
-    timeout = 1
-    readable = select.select([temp_srv_sock], [], [], timeout)[0]
-    if temp_srv_sock not in readable:
-        raise Exception(
-            "Client socket not connected in %s second(s)" % (timeout)
-        )
-    srv_sock, _ = temp_srv_sock.accept()
-    return client_sock, srv_sock
-
-
-def create_tcp_socket(module: ModuleType) -> Socket:
-    """Create a TCP socket with the CLOEXEC flag set."""
-    type_ = module.SOCK_STREAM
-    if hasattr(module, "SOCK_CLOEXEC"):  # pragma: nocover
-        # if available, set cloexec flag during socket creation
-        type_ |= module.SOCK_CLOEXEC
-    sock: Socket = module.socket(module.AF_INET, type_)
-    _set_default_tcpsock_options(module, sock)
-    return sock
+def create_socket_pair(module: ModuleType) -> tuple[Socket, Socket]:
+    """Create a connected pair of sockets using ``module.socketpair()``."""
+    return cast("tuple[Socket, Socket]", module.socketpair())
 
 
 def create_tcp_connection(
     module: ModuleType,
     address: tuple[str, str | int],
-    hostname: str | None = None,
     timeout: float | None = None,
-    use_ssl: bool = False,
-    ca: str | None = None,
-    certfile: str | None = None,
-    keyfile: str | None = None,
-    keyfile_password: str | None = None,
-    verify_certs: bool = True,
-    check_hostname: bool = False,
-    options: ssl.Options | None = None,
-    ciphers: str | None = None,
+    ssl_context: ssl.SSLContext | None = None,
+    server_hostname: str | None = None,
 ) -> Socket:
-    ssl_context: ssl.SSLContext | None = None
-    if use_ssl:
-        if check_hostname and not verify_certs:
-            raise ValueError(
-                "verify_certs must be True when check_hostname is True"
-            )
-        if keyfile and not certfile:
-            raise ValueError("certfile must be provided when keyfile is set")
-
-        # Disallow SSLv2 and SSLv3 (requiring TLSv1.0+) and OR in custom
-        # options without clobbering stdlib defaults.
-        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ssl_context.options |= ssl.OP_NO_SSLv2
-        ssl_context.options |= ssl.OP_NO_SSLv3
-        if options is not None:
-            ssl_context.options |= options
-
-        if ciphers:
-            ssl_context.set_ciphers(ciphers)
-
-        # We must set check_hostname to False prior to setting
-        # verify_mode to CERT_NONE.
-        ssl_context.check_hostname = check_hostname
-        ssl_context.verify_mode = (
-            ssl.CERT_REQUIRED if verify_certs else ssl.CERT_NONE
-        )
-        if verify_certs and not ca:
-            # Load default OS CA certs only when verifying without a
-            # private CA.
-            ssl_context.load_default_certs(ssl.Purpose.SERVER_AUTH)
-        if ca:
-            ssl_context.load_verify_locations(ca)
-        if certfile:
-            ssl_context.load_cert_chain(
-                certfile=certfile,
-                keyfile=keyfile,
-                password=keyfile_password,
-            )
-
-    end = None
     if timeout is None:
-        # thanks to create_connection() developers for
-        # this ugliness...
+        # Match socket.create_connection()'s fallback to the default timeout.
         timeout = module.getdefaulttimeout()
+
+    end: float | None = None
     if timeout is not None:
         # Reject <= 0 and NaN because socket.settimeout(0) enables non-blocking
         # mode and NaN bypasses numeric comparisons.
@@ -343,7 +232,7 @@ def create_tcp_connection(
                 "Socket",
                 ssl_context.wrap_socket(
                     raw_sock,
-                    server_hostname=hostname,
+                    server_hostname=server_hostname,
                     do_handshake_on_connect=False,
                 ),
             )
@@ -428,85 +317,3 @@ def wrap(
         return captured_function
 
     return capture
-
-
-def fileobj_to_fd(fileobj: FdLike) -> int:
-    """Return a file descriptor from a file object.
-
-    Parameters:
-    fileobj -- file object or file descriptor
-
-    Returns:
-    corresponding file descriptor
-
-    Raises:
-    TypeError if the object is invalid
-    """
-    if isinstance(fileobj, int):
-        fd = fileobj
-    else:
-        # FIXME given the protocol I don't think the try/catch/int are
-        # required.
-        try:
-            fd = int(fileobj.fileno())
-        except (AttributeError, TypeError, ValueError):
-            raise TypeError("Invalid file object: {!r}".format(fileobj))
-    # FIXME Questionable, just let select deal with it.
-    if fd < 0:
-        raise TypeError("Invalid file descriptor: {}".format(fd))
-    return fd
-
-
-def selector_select(
-    rlist: Iterable[FdLike],
-    wlist: Iterable[FdLike],
-    xlist: Iterable[FdLike],
-    timeout: float | None = None,
-    selectors_module: ModuleType = selectors,
-) -> tuple[list[FdLike], list[FdLike], list[FdLike]]:
-    """Selector-based drop-in replacement for select to overcome select
-    limitation on a maximum filehandle value.
-    """
-    if timeout is not None:
-        if not isinstance(timeout, (int, float)):
-            raise TypeError("timeout must be a number")
-        if timeout < 0:
-            raise ValueError("timeout must be non-negative")
-
-    events_mapping = {
-        selectors_module.EVENT_READ: rlist,
-        selectors_module.EVENT_WRITE: wlist,
-    }
-    fd_events: defaultdict[int, int] = defaultdict(int)
-    fd_fileobjs: defaultdict[int, list[FdLike]] = defaultdict(list)
-
-    for event, fileobjs in events_mapping.items():
-        for fileobj in fileobjs:
-            fd = fileobj_to_fd(fileobj)
-            fd_events[fd] |= event
-            fd_fileobjs[fd].append(fileobj)
-
-    selector = selectors_module.DefaultSelector()
-    for fd, events in fd_events.items():
-        try:
-            selector.register(fd, events)
-        except (ValueError, OSError) as e:
-            # gevent can raise OSError
-            raise ValueError("Invalid event mask or fd") from e
-
-    revents: list[FdLike] = []
-    wevents: list[FdLike] = []
-    xevents: list[FdLike] = []
-    try:
-        ready = selector.select(timeout)
-    finally:
-        selector.close()
-
-    for info in ready:
-        k, events = info
-        if events & selectors_module.EVENT_READ:
-            revents.extend(fd_fileobjs[k.fd])
-        elif events & selectors_module.EVENT_WRITE:
-            wevents.extend(fd_fileobjs[k.fd])
-
-    return revents, wevents, xevents

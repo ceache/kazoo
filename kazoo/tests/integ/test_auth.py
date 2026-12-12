@@ -29,6 +29,7 @@ from kazoo.exceptions import (
     AuthFailedError,
     ConnectionClosedError,
     ConnectionLoss,
+    KazooTimeoutError,
     NoAuthError,
     SessionClosedRequireSaslError,
 )
@@ -90,7 +91,10 @@ def _wait_until_unusable(client, timeout=10.0):
 
 def assert_auth_rejected(
     client,
-    start_exceptions=None,
+    start_exceptions=(
+        AuthFailedError,
+        SessionClosedRequireSaslError,
+    ),
     op_exceptions=(AuthFailedError, ConnectionClosedError, ConnectionLoss),
     timeout=5,
 ):
@@ -100,12 +104,6 @@ def assert_auth_rejected(
     asynchronously after ``start()`` returns (once the connection loop finishes
     processing the handshake or SASL failure).
     """
-    if start_exceptions is None:
-        start_exceptions = (
-            AuthFailedError,
-            SessionClosedRequireSaslError,
-            client.handler.timeout_exception,
-        )
     try:
         try:
             client.start(timeout=timeout)
@@ -196,7 +194,7 @@ class TestTLSAuthentication:
             client,
             start_exceptions=(
                 ConnectionLoss,
-                client.handler.timeout_exception,
+                KazooTimeoutError,
                 ConnectionClosedError,
             ),
         )
