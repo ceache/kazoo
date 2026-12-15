@@ -14,49 +14,24 @@ environments that use threads.
 from __future__ import annotations
 
 import queue
+import selectors
 import socket
+import ssl
 import threading
 import time
-from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from kazoo.handlers import utils
 from kazoo.handlers._base import _SequentialHandlerBase
-from kazoo.handlers.utils import selector_select
 from kazoo.interfaces import IHandler
 
 if TYPE_CHECKING:
     from kazoo.interfaces import (
         Event,
-        FdLike,
         Lockable,
         ReentrantLock,
-        Socket,
         SpawnedFunc,
     )
-
-
-def _to_fileno(obj: FdLike) -> int:
-    if isinstance(obj, int):
-        fd = int(obj)
-    elif hasattr(obj, "fileno"):
-        fd = obj.fileno()
-        if not isinstance(fd, int):
-            raise TypeError("fileno() returned a non-integer")
-        fd = int(fd)
-    else:
-        raise TypeError("argument must be an int, or have a fileno() method.")
-
-    if fd < 0:
-        raise ValueError(
-            "file descriptor cannot be a negative integer (%d)" % (fd,)
-        )
-
-    return fd
-
-
-class KazooTimeoutError(Exception):
-    pass
 
 
 def _create_condition() -> threading.Condition:
@@ -69,7 +44,7 @@ class AsyncResult(utils.AsyncResult):
     __slots__ = ()
 
     def __init__(self, handler: Any) -> None:
-        super().__init__(handler, _create_condition, KazooTimeoutError)
+        super().__init__(handler, _create_condition)
 
 
 class SequentialThreadingHandler(_SequentialHandlerBase, IHandler):
@@ -102,10 +77,10 @@ class SequentialThreadingHandler(_SequentialHandlerBase, IHandler):
     """
 
     name = "sequential_threading_handler"
-    timeout_exception = KazooTimeoutError
-    sleep_func = staticmethod(time.sleep)  # type: ignore[assignment]
+    _socket_module: ClassVar[Any] = socket
+    sleep_func = staticmethod(time.sleep)
     queue_impl = queue.Queue
-    queue_empty = queue.Empty
+    ssl_context_cls = ssl.SSLContext
 
     def __init__(self) -> None:
         """Create a :class:`SequentialThreadingHandler` instance"""
@@ -117,19 +92,8 @@ class SequentialThreadingHandler(_SequentialHandlerBase, IHandler):
     def _current_worker(self) -> threading.Thread:
         return threading.current_thread()
 
-    def select(
-        self, *args: Any, **kwargs: Any
-    ) -> tuple[Iterable[FdLike], Iterable[FdLike], Iterable[FdLike]]:
-        return selector_select(*args, **kwargs)
-
-    def socket(self) -> Socket:
-        return utils.create_tcp_socket(socket)
-
-    def create_connection(self, *args: Any, **kwargs: Any) -> Socket:
-        return utils.create_tcp_connection(socket, *args, **kwargs)
-
-    def create_socket_pair(self) -> tuple[Socket, Socket]:
-        return utils.create_socket_pair(socket)
+    def create_selector(self) -> selectors.BaseSelector:
+        return selectors.DefaultSelector()
 
     def event_object(self) -> Event:
         """Create an appropriate Event object"""
@@ -137,9 +101,7 @@ class SequentialThreadingHandler(_SequentialHandlerBase, IHandler):
 
     def lock_object(self) -> Lockable:
         """Create a lock object"""
-        # Note: This is not ideal, but the ContextManager Protocol seems to
-        # think you should return an object of the same type.
-        return cast("Lockable", threading.Lock())
+        return threading.Lock()
 
     def rlock_object(self) -> ReentrantLock:
         """Create an appropriate RLock object"""

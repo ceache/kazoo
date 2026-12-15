@@ -62,6 +62,10 @@ class KeeperState(str, Enum):
 
         Zookeeper is currently attempting to establish a connection.
 
+    .. attribute:: CLOSED
+
+        The connection has been closed.
+
     .. attribute:: EXPIRED_SESSION
 
         The prior session was invalid, all prior ephemeral nodes are
@@ -75,13 +79,6 @@ class KeeperState(str, Enum):
     CONNECTING = "CONNECTING"
     CLOSED = "CLOSED"
     EXPIRED_SESSION = "EXPIRED_SESSION"
-
-
-CLOSED_STATES = (
-    KeeperState.EXPIRED_SESSION,
-    KeeperState.AUTH_FAILED,
-    KeeperState.CLOSED,
-)
 
 
 # This is a (str, Enum) for backwards compatibility.
@@ -234,6 +231,10 @@ class ZnodeStat(NamedTuple):
 
         The number of changes to the ACL of this znode.
 
+    .. attribute:: children_version (cversion)
+
+        The number of changes to the children of this znode.
+
     .. attribute:: owner_session_id (ephemeralOwner)
 
         The session id of the owner of this znode if the znode is an
@@ -247,6 +248,10 @@ class ZnodeStat(NamedTuple):
     .. attribute:: children_count (numChildren)
 
         The number of children of this znode.
+
+    .. attribute:: pzxid
+
+        The transaction id of the last change to the children of this znode.
 
     """
 

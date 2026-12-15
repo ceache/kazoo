@@ -25,6 +25,7 @@ import pytest
 from kazoo.exceptions import (
     AuthFailedError,
     ConnectionLoss,
+    KazooTimeoutError,
     NoAuthError,
     SessionClosedRequireSaslError,
 )
@@ -211,7 +212,7 @@ class TestSASLGSSAPIAuthentication:
             start_exceptions=(
                 AuthFailedError,
                 SessionClosedRequireSaslError,
-                client.handler.timeout_exception,
+                KazooTimeoutError,
                 ConnectionLoss,
             ),
         )

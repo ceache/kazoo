@@ -6,9 +6,10 @@ import inspect
 import logging
 import math
 import re
+import ssl
 import time
 import warnings
-from collections import defaultdict, deque
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from posixpath import split
@@ -24,20 +25,30 @@ from kazoo.exceptions import (
     KazooException,
     NodeExistsError,
     NoNodeError,
+    ReplyTooLargeError,
     SessionExpiredError,
     WriterNotClosedException,
 )
+from kazoo.handlers._base import _SequentialHandlerBase
 from kazoo.handlers.threading import SequentialThreadingHandler
 from kazoo.handlers.utils import capture_exceptions, wrap
 from kazoo.hosts import collect_hosts
+from kazoo.interfaces import (
+    ListenerFunc as ListenerFunc,
+)
+from kazoo.interfaces import (
+    WatchFunc as WatchFunc,
+)
 from kazoo.loggingsupport import BLATHER
 from kazoo.protocol.connection import ConnectionHandler
+from kazoo.protocol.framing import JUTE_MAX_BUFFER
 from kazoo.protocol.paths import _prefix_root, normpath
+from kazoo.protocol.paths import unchroot as _unchroot
+from kazoo.protocol.sasl import SASLConfig
 from kazoo.protocol.serialization import (
     AddWatch,
     Auth,
     CheckVersion,
-    CloseInstance,
     Create,
     Create2,
     CreateContainer,
@@ -55,8 +66,28 @@ from kazoo.protocol.serialization import (
     Sync,
     Transaction,
 )
+from kazoo.protocol.session import RequestManager, WatcherManager
+from kazoo.protocol.statemachine import (
+    AuthFailed,
+    ClientEvent,
+    ClientState,
+    CloseRequested,
+    CloseSocket,
+    Closing,
+    Connected,
+    EmitKazooStateChange,
+    ExpiredSession,
+    FailPendingRequests,
+    Inactive,
+    InvalidateWatchers,
+    LogStateTransition,
+    ResetSessionData,
+    ResolveConnectResult,
+    SideEffect,
+    StateMachineDriver,
+    UpdateSessionData,
+)
 from kazoo.protocol.states import (
-    CLOSED_STATES,
     AddWatchMode,
     Callback,
     EventType,
@@ -64,7 +95,9 @@ from kazoo.protocol.states import (
     KeeperState,
     WatchedEvent,
     WatcherType,
+    ZnodeStat,
 )
+from kazoo.protocol.tls import SSLContextCache, TLSConfig
 
 # convenience API
 from kazoo.recipe.barrier import Barrier, DoubleBarrier
@@ -83,9 +116,7 @@ if TYPE_CHECKING:
     from types import TracebackType
     from typing import Annotated
 
-    from kazoo.handlers.gevent import SequentialGeventHandler
-    from kazoo.interfaces import IAsyncResult, IHandler
-    from kazoo.protocol.states import ZnodeStat
+    from kazoo.interfaces import Event, IAsyncResult, ICompletion, IHandler
 
     class _Gt:
         def __init__(self, gt: int) -> None:
@@ -93,6 +124,20 @@ if TYPE_CHECKING:
 
     PositiveInt = Annotated[int, _Gt(0)]
 
+
+__all__ = [
+    "AddWatchMode",
+    "EventType",
+    "KazooClient",
+    "KazooRetryParams",
+    "KazooState",
+    "KeeperState",
+    "SASLConfig",
+    "TransactionRequest",
+    "WatchedEvent",
+    "WatcherType",
+    "ZnodeStat",
+]
 
 ENVI_VERSION = re.compile(r"([\d\.]*).*", re.DOTALL)
 ENVI_VERSION_KEY = "zookeeper.version"
@@ -121,12 +166,6 @@ class LegacyRetryParams(TypedDict, total=False):
     retry_max_delay: float
 
 
-# Signature for functions called by add_listener
-ListenerFunc = Callable[[KazooState], bool | None]
-
-# Signatures for get, get_children and exists watches
-WatchFunc = Callable[[WatchedEvent], bool | None]
-
 GenericArgs = ParamSpec("GenericArgs")
 
 
@@ -150,7 +189,7 @@ class KazooClient:
     Watch functions registered with this class will not get session
     events, unlike the default Zookeeper watches. They will also be
     called with a single argument, a
-    :class:`~kazoo.protocol.states.WatchedEvent` instance.
+    :class:`~kazoo.client.WatchedEvent` instance.
 
     """
 
@@ -160,10 +199,10 @@ class KazooClient:
         hosts: str | list[str] = "127.0.0.1:2181",
         timeout: float = 10.0,
         client_id: tuple[int | None, bytes] | None = None,
-        handler: IHandler | SequentialGeventHandler | None = None,
+        handler: IHandler | None = None,
         default_acl: Sequence[ACL] | None = None,
         auth_data: Iterable[tuple[str, str]] | None = None,
-        sasl_options: dict[str, str] | None = None,
+        sasl_options: Mapping[str, Any] | SASLConfig | None = None,
         read_only: bool | None = None,
         randomize_hosts: bool = True,
         connection_retry: KazooRetry | KazooRetryParams | None = None,
@@ -177,6 +216,7 @@ class KazooClient:
         verify_certs: bool = True,
         check_hostname: bool = False,
         concurrent_request_limit: PositiveInt | None = None,
+        max_buffer: PositiveInt = JUTE_MAX_BUFFER,
     ) -> None: ...
 
     # FIXME This should be deprecated then killed
@@ -191,10 +231,10 @@ class KazooClient:
         hosts: str | list[str] = "127.0.0.1:2181",
         timeout: float = 10.0,
         client_id: tuple[int | None, bytes] | None = None,
-        handler: IHandler | SequentialGeventHandler | None = None,
+        handler: IHandler | None = None,
         default_acl: Sequence[ACL] | None = None,
         auth_data: Iterable[tuple[str, str]] | None = None,
-        sasl_options: dict[str, str] | None = None,
+        sasl_options: Mapping[str, Any] | SASLConfig | None = None,
         read_only: bool | None = None,
         randomize_hosts: bool = True,
         connection_retry: KazooRetry | KazooRetryParams | None = None,
@@ -208,6 +248,7 @@ class KazooClient:
         verify_certs: bool = True,
         check_hostname: bool = False,
         concurrent_request_limit: PositiveInt | None = None,
+        max_buffer: PositiveInt = JUTE_MAX_BUFFER,
         **kwargs: Unpack[LegacyRetryParams],
     ) -> None: ...
 
@@ -216,10 +257,10 @@ class KazooClient:
         hosts: str | list[str] = "127.0.0.1:2181",
         timeout: float = 10.0,
         client_id: tuple[int | None, bytes] | None = None,
-        handler: IHandler | SequentialGeventHandler | None = None,
+        handler: IHandler | None = None,
         default_acl: Sequence[ACL] | None = None,
         auth_data: Iterable[tuple[str, str]] | None = None,
-        sasl_options: dict[str, str] | None = None,
+        sasl_options: Mapping[str, Any] | SASLConfig | None = None,
         read_only: bool | None = None,
         randomize_hosts: bool = True,
         connection_retry: KazooRetry | KazooRetryParams | None = None,
@@ -233,6 +274,7 @@ class KazooClient:
         verify_certs: bool = True,
         check_hostname: bool = False,
         concurrent_request_limit: PositiveInt | None = None,
+        max_buffer: PositiveInt = JUTE_MAX_BUFFER,
         **kwargs: Unpack[LegacyRetryParams],
     ) -> None:
         """Create a :class:`KazooClient` instance. All time arguments
@@ -243,9 +285,12 @@ class KazooClient:
         :param timeout: The longest to wait for a Zookeeper connection.
         :param client_id: A Zookeeper client id, used when
                           re-establishing a prior session connection.
-        :param handler: An instance of a class implementing the
-                        :class:`~kazoo.interfaces.IHandler` interface
-                        for callback handling.
+        :param handler:
+            An instance of one of the bundled handlers:
+            :class:`~kazoo.handlers.threading.SequentialThreadingHandler`
+            (the default),
+            :class:`~kazoo.handlers.gevent.SequentialGeventHandler`, or
+            :class:`~kazoo.handlers.eventlet.SequentialEventletHandler`.
         :param default_acl: A default ACL used on node creation.
         :param auth_data:
             A list of authentication credentials to use for the
@@ -253,7 +298,8 @@ class KazooClient:
             tuples as :meth:`add_auth` takes.
         :param sasl_options:
             SASL options for the connection, if SASL support is to be used.
-            Should be a dict of SASL options passed to the underlying
+            May be a :class:`~kazoo.client.SASLConfig` instance or a mapping
+            of SASL options passed to the underlying
             `pure-sasl <https://pypi.org/project/pure-sasl>`_ library.
 
             For example using the DIGEST-MD5 mechanism:
@@ -301,6 +347,12 @@ class KazooClient:
             Maximum number of concurrent in-flight requests permitted on the
             connection to the ZooKeeper server. Must be a positive integer,
             or ``None`` (the default) to disable rate limiting.
+        :param max_buffer:
+            Maximum reply size in bytes accepted from the ZooKeeper server
+            (before the 88-byte reply header, length, and stat overhead).
+            Defaults to :data:`~kazoo.protocol.framing.JUTE_MAX_BUFFER`
+            (``0xFFFFF``) and must match the server's ``jute.maxbuffer`` when
+            that is raised.
 
         Basic Example:
 
@@ -348,10 +400,8 @@ class KazooClient:
         self.logger = logger or log
 
         # Record the handler strategy used
-        # FIXME we need to work on making SequentialGeventHandler being an
-        # IHandler to make this cleaner but for now this will do.
-        self.handler = cast(
-            "IHandler", handler if handler else SequentialThreadingHandler()
+        self.handler: IHandler = (
+            handler if handler else SequentialThreadingHandler()
         )
         if inspect.isclass(self.handler):
             raise ConfigurationError(
@@ -359,6 +409,7 @@ class KazooClient:
                 "not the class: %s" % self.handler
             )
 
+        self._auth_lock = self.handler.lock_object()
         self.auth_data = set(auth_data if auth_data else [])
         if default_acl is not None:
             _validate_acl_sequence(default_acl, name="default_acl")
@@ -373,13 +424,12 @@ class KazooClient:
         self.keyfile = keyfile
         self.keyfile_password = keyfile_password
         self.ca = ca
-        if concurrent_request_limit is not None and (
-            isinstance(concurrent_request_limit, bool)
-            or not isinstance(concurrent_request_limit, int)
-            or concurrent_request_limit <= 0
-        ):
-            raise ConfigurationError(
-                "concurrent_request_limit must be an int greater than 0"
+        self._ssl_context_cache = SSLContextCache()
+        # Validate TLS configuration eagerly on construction.
+        _ = self.tls_config
+        if concurrent_request_limit is not None:
+            _require_positive_int(
+                concurrent_request_limit, "concurrent_request_limit"
             )
         self.concurrent_request_limit = concurrent_request_limit
         if concurrent_request_limit is not None:
@@ -387,25 +437,32 @@ class KazooClient:
                 "Zookeeper client rate-limited to %d concurrent requests",
                 concurrent_request_limit,
             )
+        _require_positive_int(max_buffer, "max_buffer")
+        self.max_buffer = max_buffer
 
         # Curator like simplified state tracking, and listeners for
         # state transitions
-        self._state: KeeperState = KeeperState.CLOSED
-        self.state: KazooState = KazooState.LOST
+        self._listener_lock = self.handler.lock_object()
+        self._pending_state_changes: deque[
+            tuple[KazooState, tuple[ListenerFunc, ...]]
+        ] = deque()
+        self._pending_connect_resolutions: deque[
+            tuple[IAsyncResult, bool, Exception | None]
+        ] = deque()
+        self._pending_request_failures: deque[
+            tuple[Exception, list[ICompletion[Any]]]
+        ] = deque()
+        self._notifying_listeners: bool = False
+        self._state_machine = StateMachineDriver(
+            self._execute_effect,
+            lock=self.handler.rlock_object(),
+            post_dispatch=self._drain_state_changes,
+        )
+        self._request_manager = RequestManager(lock=self.handler.lock_object())
+        self._watcher_manager = WatcherManager(lock=self.handler.lock_object())
+        self._last_notified_state: KazooState = KazooState.LOST
         self.state_listeners: set[ListenerFunc] = set()
-        self._child_watchers: defaultdict[str, set[WatchFunc]] = defaultdict(
-            set
-        )
-        self._data_watchers: defaultdict[str, set[WatchFunc]] = defaultdict(
-            set
-        )
-        self._persistent_watchers: defaultdict[str, set[WatchFunc]] = (
-            defaultdict(set)
-        )
-        self._persistent_recursive_watchers: defaultdict[
-            str, set[WatchFunc]
-        ] = defaultdict(set)
-        self._reset()
+        self.last_zxid = 0
         self.read_only = read_only
 
         if client_id:
@@ -427,59 +484,27 @@ class KazooClient:
         # ZK uses milliseconds
         self._session_timeout = int(timeout * 1000)
 
-        # We use events like twitter's client to track current and
-        # desired state (connected, and whether to shutdown)
-        self._live = self.handler.event_object()
-        self._writer_stopped = self.handler.event_object()
-        self._stopped = self.handler.event_object()
-        self._stopped.set()
-        self._writer_stopped.set()
         self._conn_result: IAsyncResult | None = None
-        self._auth_error: Exception | None = None
+        self._start_lock = self.handler.lock_object()
+        self._closing_done: Event | None = None
+        # Whether this client started the handler and so owns stopping it.
+        self._handler_started = False
 
         self._conn_retry, self._retry = self._build_retry_policies(
             connection_retry, command_retry, extra_kwargs
         )
 
         # Managing legacy SASL options
-        for scheme, auth in self.auth_data:
-            if scheme != "sasl":
-                continue
-            if sasl_options:
-                raise ConfigurationError(
-                    "Multiple SASL configurations provided"
-                )
-            warnings.warn(
-                "Passing SASL configuration as part of the auth_data is "
-                "deprecated, please use the sasl_options configuration "
-                "instead",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            username, password = auth.split(":")
-            # Generate an equivalent SASL configuration
-            sasl_options = {
-                "username": username,
-                "password": password,
-                "mechanism": "DIGEST-MD5",
-                "service": "zookeeper",
-                "principal": "zk-sasl-md5",
-            }
-        # Cleanup
-        self.auth_data = set(
-            [
-                (scheme, auth)
-                for scheme, auth in self.auth_data
-                if scheme != "sasl"
-            ]
+        sasl_config, self.auth_data = SASLConfig.from_client_options(
+            sasl_options, self.auth_data
         )
 
-        self._conn_retry.interrupt = lambda: self._stopped.is_set()
         self._connection = ConnectionHandler(
             self,
             self._conn_retry.copy(),
             logger=self.logger,
-            sasl_options=sasl_options,
+            sasl_config=sasl_config,
+            max_buffer=max_buffer,
         )
 
         self.Barrier = partial(Barrier, self)
@@ -500,13 +525,6 @@ class KazooClient:
         self.SetPartitioner = partial(SetPartitioner, self)
         self.Semaphore = partial(Semaphore, self)
         self.ShallowParty = partial(ShallowParty, self)
-
-        # If we got any unhandled keywords, complain like Python would
-        if extra_kwargs:
-            raise TypeError(
-                "__init__() got unexpected keyword arguments: %s"
-                % (sorted(extra_kwargs.keys()),)
-            )
 
     def _build_retry_policies(
         self,
@@ -611,42 +629,34 @@ class KazooClient:
         """
         return self._retry.copy()(func, *args, **kwargs)
 
-    def _reset(self) -> None:
+    def _reset(self, keeper_state: KeeperState | None = None) -> None:
         """Resets a variety of client states for a new connection."""
-        self._queue: deque[tuple[Any, IAsyncResult]] = deque()
-        self._pending: deque[tuple[Any, IAsyncResult, int]] = deque()
-
-        self._reset_watchers()
+        self._reset_watchers(keeper_state)
         self._reset_session()
         self.last_zxid = 0
-        self._protocol_version: int | None = None
 
-    def _reset_watchers(self) -> None:
-        watchers: list[WatchFunc] = []
-        for child_watchers in self._child_watchers.values():
-            watchers.extend(child_watchers)
-
-        for data_watchers in self._data_watchers.values():
-            watchers.extend(data_watchers)
-
-        for persistent_watchers in self._persistent_watchers.values():
-            watchers.extend(persistent_watchers)
-
-        for pr_watchers in self._persistent_recursive_watchers.values():
-            watchers.extend(pr_watchers)
-
-        self._child_watchers = defaultdict(set)
-        self._data_watchers = defaultdict(set)
-        self._persistent_watchers = defaultdict(set)
-        self._persistent_recursive_watchers = defaultdict(set)
-
-        ev = WatchedEvent(EventType.NONE, self._state, None)
+    def _reset_watchers(self, keeper_state: KeeperState | None = None) -> None:
+        watchers = self._watcher_manager.reset()
+        if not watchers:
+            return
+        state = self.client_state if keeper_state is None else keeper_state
+        ev = WatchedEvent(EventType.NONE, state, None)
         for watch in watchers:
             self.handler.dispatch_callback(Callback("watch", watch, (ev,)))
 
     def _reset_session(self) -> None:
         self._session_id = None
         self._session_passwd = b"\x00" * 16
+
+    @property
+    def state_machine(self) -> ClientState:
+        """Returns the current immutable dataclass state instance."""
+        return self._state_machine.state
+
+    @property
+    def state(self) -> KazooState:
+        """Returns the current KazooState (LOST, SUSPENDED, or CONNECTED)."""
+        return self._state_machine.state.kazoo_state
 
     @property
     def client_state(self) -> KeeperState:
@@ -656,7 +666,32 @@ class KazooClient:
         not as useful as the simplified KazooState information.
 
         """
-        return self._state
+        return self._state_machine.state.keeper_state
+
+    @property
+    def tls_config(self) -> TLSConfig:
+        """Typed TLS configuration derived dynamically from client fields."""
+        return TLSConfig(
+            use_ssl=self.use_ssl,
+            ca=self.ca,
+            certfile=self.certfile,
+            keyfile=self.keyfile,
+            keyfile_password=self.keyfile_password,
+            verify_certs=self.verify_certs,
+            check_hostname=self.check_hostname,
+        )
+
+    def _get_ssl_context(self) -> ssl.SSLContext | None:
+        """Return a cached :class:`ssl.SSLContext` for current TLS settings.
+
+        Automatically rebuilds the context if any TLS attribute changes or if
+        the ``ca``, ``certfile``, or ``keyfile`` on disk is modified/rotated.
+        """
+        if not self.use_ssl:
+            return None
+        return self._ssl_context_cache.get(
+            self.tls_config, ssl_context_cls=self.handler.ssl_context_cls
+        )
 
     @property
     def client_id(self) -> tuple[int | None, bytes] | None:
@@ -667,15 +702,30 @@ class KazooClient:
                   password.
         :rtype: tuple
         """
-        if self._live.is_set():
-            return (self._session_id, self._session_passwd)
+        state = self._state_machine.state
+        if isinstance(state, (Connected, Closing)):
+            return (state.session_id, state.session_passwd)
         return None
 
     @property
     def connected(self) -> bool:
         """Returns whether the Zookeeper connection has been
         established."""
-        return self._live.is_set()
+        state = self._state_machine.state
+        return state.is_connected and state.is_connecting_allowed
+
+    @property
+    def is_stopped(self) -> bool:
+        """Returns whether the client is stopped/closed."""
+        return (
+            isinstance(self._state_machine.state, Inactive)
+            and self._connection.connection_stopped.is_set()
+        )
+
+    @property
+    def is_terminal(self) -> bool:
+        """Returns whether the client is in a terminal state."""
+        return self._state_machine.state.is_terminal
 
     @staticmethod
     def _parse_hosts(
@@ -733,35 +783,72 @@ class KazooClient:
         """Add a function to be called for connection state changes.
 
         This function will be called with a
-        :class:`~kazoo.protocol.states.KazooState` instance indicating
+        :class:`~kazoo.client.KazooState` instance indicating
         the new connection state on state transitions.
 
         .. warning::
 
-            This function must not block. If its at all likely that it
-            might need data or a value that could result in blocking
-            than the :meth:`~kazoo.interfaces.IHandler.spawn` method
-            should be used so that the listener can return immediately.
+            This function must not block. If it might need data or a
+            value that could block, hand that work to your own thread or
+            greenlet so the listener can return immediately.
+            Listeners execute synchronously on whichever thread/greenlet
+            triggered the state transition (for example the connection
+            loop or a thread calling :meth:`stop`), after Kazoo releases
+            its internal state-machine dispatch lock.
 
         """
         if not callable(listener):
             raise ConfigurationError("listener must be callable")
-        self.state_listeners.add(listener)
+        with self._listener_lock:
+            self.state_listeners.add(listener)
 
     def remove_listener(self, listener: ListenerFunc) -> None:
         """Remove a listener function"""
-        self.state_listeners.discard(listener)
+        with self._listener_lock:
+            self.state_listeners.discard(listener)
 
-    def _make_state_change(self, state: KazooState) -> None:
-        # skip if state is current
-        if self.state == state:
+    def _enqueue_state_change(self, state: KazooState) -> None:
+        with self._listener_lock:
+            if state == self._last_notified_state:
+                return
+            self._last_notified_state = state
+            self._pending_state_changes.append(
+                (state, tuple(self.state_listeners))
+            )
+
+    def _enqueue_connect_resolution(
+        self, success: bool, exc: Exception | None = None
+    ) -> None:
+        conn_result = self._conn_result
+        if conn_result is None or conn_result.ready():
             return
+        if not success and exc is None:
+            return
+        with self._listener_lock:
+            self._pending_connect_resolutions.append(
+                (conn_result, success, exc)
+            )
 
-        self.state = state
+    @staticmethod
+    def _apply_connect_resolution(
+        conn_result: IAsyncResult,
+        success: bool,
+        exc: Exception | None,
+    ) -> None:
+        if conn_result.ready():
+            return
+        if success:
+            conn_result.set(True)
+        elif exc is not None:
+            conn_result.set_exception(exc)
 
-        # Create copy of listeners for iteration in case one needs to
-        # remove itself
-        for listener in list(self.state_listeners):
+    def _dispatch_state_change(
+        self, state: KazooState, listeners: tuple[ListenerFunc, ...]
+    ) -> None:
+        for listener in listeners:
+            with self._listener_lock:
+                if listener not in self.state_listeners:
+                    continue
             try:
                 remove = listener(state)
                 if remove is True:
@@ -769,168 +856,162 @@ class KazooClient:
             except Exception:
                 self.logger.exception("Error in connection state listener")
 
-    def _session_callback(self, state: KeeperState) -> None:
-        if state == self._state:
+    def _enqueue_request_failures(
+        self, exc: Exception, completions: list[ICompletion[Any]]
+    ) -> None:
+        if not completions:
             return
+        with self._listener_lock:
+            self._pending_request_failures.append((exc, completions))
 
-        # Note that we don't check self.state == LOST since that's also
-        # the client's initial state
-        closed_state = self._state in CLOSED_STATES
-        self._state = state
-
-        # If we were previously closed or had an expired session, and
-        # are now connecting, don't bother with the rest of the
-        # transitions since they only apply after
-        # we've established a connection
-        if closed_state and state == KeeperState.CONNECTING:
-            self.logger.log(BLATHER, "Skipping state change")
+    def _drain_state_changes(self) -> None:
+        if (
+            not self._pending_request_failures
+            and not self._pending_state_changes
+            and not self._pending_connect_resolutions
+        ):
             return
-
-        if state in (KeeperState.CONNECTED, KeeperState.CONNECTED_RO):
-            self.logger.info(
-                "Zookeeper connection established, state: %s", state
-            )
-            self._live.set()
-            if self._conn_result is not None and not self._conn_result.ready():
-                self._conn_result.set(True)
-            self._make_state_change(KazooState.CONNECTED)
-        elif state in CLOSED_STATES:
-            self.logger.info("Zookeeper session closed, state: %s", state)
-            self._live.clear()
-            if self._conn_result is not None and not self._conn_result.ready():
-                if state == KeeperState.AUTH_FAILED:
-                    if isinstance(self._auth_error, AuthFailedError):
-                        err: Exception = self._auth_error
-                    elif self._auth_error is not None:
-                        err = AuthFailedError("Authentication failed")
-                        err.__cause__ = self._auth_error
+        with self._listener_lock:
+            if self._notifying_listeners:
+                return
+            self._notifying_listeners = True
+        try:
+            while True:
+                failure_item: (
+                    tuple[Exception, list[ICompletion[Any]]] | None
+                ) = None
+                state_item: (
+                    tuple[KazooState, tuple[ListenerFunc, ...]] | None
+                ) = None
+                conn_item: (
+                    tuple[IAsyncResult, bool, Exception | None] | None
+                ) = None
+                with self._listener_lock:
+                    if self._pending_request_failures:
+                        failure_item = self._pending_request_failures.popleft()
+                    elif self._pending_state_changes:
+                        state_item = self._pending_state_changes.popleft()
+                    elif self._pending_connect_resolutions:
+                        conn_item = self._pending_connect_resolutions.popleft()
                     else:
-                        err = AuthFailedError("Authentication failed")
-                    self._conn_result.set_exception(err)
-                elif state == KeeperState.CLOSED:
-                    self._conn_result.set_exception(
-                        ConnectionClosedError("Connection closed")
-                    )
-            self._make_state_change(KazooState.LOST)
-            self._notify_pending(state)
-            self._reset()
-        else:
-            self.logger.info("Zookeeper connection lost")
-            # Connection lost
-            self._live.clear()
-            self._notify_pending(state)
-            self._make_state_change(KazooState.SUSPENDED)
-            self._reset_watchers()
+                        self._notifying_listeners = False
+                        return
+                if failure_item is not None:
+                    exc, completions = failure_item
+                    for async_object in completions:
+                        async_object.set_exception(exc)
+                elif state_item is not None:
+                    self._dispatch_state_change(*state_item)
+                elif conn_item is not None:
+                    self._apply_connect_resolution(*conn_item)
+        except BaseException:
+            with self._listener_lock:
+                self._notifying_listeners = False
+            raise
 
-    def _notify_pending(self, state: KeeperState) -> None:
-        """Used to clear a pending response queue and request queue
-        during connection drops."""
-        exc: KazooException
-        if state == KeeperState.AUTH_FAILED:
-            exc = AuthFailedError()
-        elif state == KeeperState.EXPIRED_SESSION:
-            exc = SessionExpiredError()
-        else:
-            exc = ConnectionLoss()
+    def send_event(self, event: ClientEvent) -> None:
+        """Thread/Greenlet-safe entry point for state machine events."""
+        self._state_machine.send_event(event)
 
-        while True:
-            try:
-                request, async_object, xid = self._pending.popleft()
-                if async_object:
-                    async_object.set_exception(exc)
-            except IndexError:
-                break
+    def _execute_effect(self, effect: SideEffect) -> None:
+        """Route and execute descriptive side effects."""
+        match effect:
+            case LogStateTransition(level=level, message=message, args=args):
+                self.logger.log(level, message, *args)
 
-        while True:
-            try:
-                request, async_object = self._queue.popleft()
-                if async_object:
-                    async_object.set_exception(exc)
-            except IndexError:
-                break
+            case ResolveConnectResult(success=True):
+                self._enqueue_connect_resolution(True)
+
+            case ResolveConnectResult(success=False, exception=exc):
+                self._enqueue_connect_resolution(False, exc)
+
+            case EmitKazooStateChange(new_state=new_state):
+                self._enqueue_state_change(new_state)
+
+            case FailPendingRequests(keeper_state=keeper_state):
+                exc, completions = self._request_manager.drain_all(
+                    keeper_state
+                )
+                self._enqueue_request_failures(exc, completions)
+
+            case CloseSocket():
+                completions = self._connection.close_socket_for_effect()
+                self._enqueue_request_failures(ConnectionLoss(), completions)
+
+            case InvalidateWatchers():
+                self._reset_watchers()
+
+            case ResetSessionData(keeper_state=keeper_state):
+                self._reset(keeper_state)
+                self._connection.execute_effect(effect)
+
+            case UpdateSessionData(session_id=sid, session_passwd=passwd):
+                self._session_id = sid
+                self._session_passwd = passwd
+
+            case _:
+                self._connection.execute_effect(effect)
+
+    def _needs_close(self) -> bool:
+        conn_result = self._conn_result
+        return (
+            not self.is_stopped
+            or self._connection.has_active_routine
+            or self._handler_started
+            or (conn_result is not None and not conn_result.ready())
+        )
 
     def _safe_close(self) -> None:
-        self.handler.stop()
-        if self._conn_result is not None and not self._conn_result.ready():
-            self._conn_result.set_exception(
-                ConnectionClosedError("Connection closed")
-            )
         timeout = self._session_timeout // 1000
         if timeout < 10:
             timeout = 10
-        if not self._connection.stop(timeout):
+        stopped = False
+        try:
+            stopped = self._connection.stop(timeout)
+        finally:
+            conn_result = self._conn_result
+            if conn_result is not None and not conn_result.ready():
+                conn_result.set_exception(
+                    ConnectionClosedError("Connection closed")
+                )
+            try:
+                if self._handler_started:
+                    self.handler.stop()
+            finally:
+                self._handler_started = False
+        if not stopped:
             raise WriterNotClosedException(
                 "Writer still open from prior connection "
                 "and wouldn't close after %s seconds" % timeout
             )
-
-    def _call(
-        self, request: object, async_object: IAsyncResult
-    ) -> bool | None:
-        """Ensure the client is in CONNECTED or SUSPENDED state and put the
-        request in the queue if it is.
-
-        Returns False if the call short circuits due to AUTH_FAILED,
-        CLOSED, or EXPIRED_SESSION state.
-
-        """
-
-        if self._state == KeeperState.AUTH_FAILED:
-            async_object.set_exception(AuthFailedError())
-            return False
-        elif self._state == KeeperState.CLOSED:
-            async_object.set_exception(
-                ConnectionClosedError("Connection has been closed")
-            )
-            return False
-        elif self._state == KeeperState.EXPIRED_SESSION:
-            async_object.set_exception(SessionExpiredError())
-            return False
-
-        self._queue.append((request, async_object))
-
-        # wake the connection, guarding against a race with close()
-        write_sock = self._connection._write_sock
-        if write_sock is None:
-            async_object.set_exception(
-                ConnectionClosedError("Connection has been closed")
-            )
-            return None
-        try:
-            write_sock.send(b"\0")
-        except:  # NOQA
-            async_object.set_exception(
-                ConnectionClosedError("Connection has been closed")
-            )
-        return None
-
-    def _call_async(self, request: object) -> IAsyncResult:
-        """Create an async result, enqueue ``request``, and return it."""
-        async_result = self.handler.async_result()
-        self._call(request, async_result)
-        return async_result
 
     def start(self, timeout: float = 15.0) -> None:
         """Initiate connection to ZK.
 
         :param timeout: Time in seconds to wait for connection to
                         succeed.
-        :raises: :attr:`~kazoo.interfaces.IHandler.timeout_exception`
+        :raises: :exc:`~kazoo.exceptions.KazooTimeoutError`
                  if the connection wasn't established within `timeout`
                  seconds.
         :raises: :exc:`~kazoo.exceptions.AuthFailedError` if authentication
                  failed during connection establishment.
 
         """
-        if self._live.is_set():
-            return
+        if self.connected:
+            conn_result = self._conn_result
+            if conn_result is None or conn_result.ready():
+                return
 
         async_result = self.start_async()
         try:
             async_result.get(timeout=timeout)
-        except Exception:
-            self.stop()
-            self.close()
+        except BaseException:
+            self._close_single_flight(
+                send_close=not isinstance(
+                    self._state_machine.state, AuthFailed
+                ),
+                close_transport=True,
+            )
             raise
 
         if self.chroot and not self.exists("/"):
@@ -940,6 +1021,74 @@ class KazooClient:
                 stacklevel=2,
             )
 
+    def _reuse_active_conn_result(self) -> IAsyncResult | None:
+        """Return a completed or in-flight connect result if already active."""
+        state = self._state_machine.state
+        if state.is_connected and state.is_connecting_allowed:
+            conn_result = self._conn_result
+            if conn_result is None or conn_result.ready():
+                result = self.handler.async_result()
+                result.set(True)
+                return result
+            return conn_result
+
+        if (
+            state.is_connecting_allowed
+            and not self._connection.connection_stopped.is_set()
+        ):
+            conn_result = self._conn_result
+            if conn_result is not None and not conn_result.ready():
+                return conn_result
+            with self._state_machine.locked():
+                cur_state = self._state_machine.state
+                if cur_state.is_connected and cur_state.is_connecting_allowed:
+                    conn_result = self._conn_result
+                    if conn_result is None or conn_result.ready():
+                        result = self.handler.async_result()
+                        result.set(True)
+                        return result
+                    return conn_result
+                if (
+                    cur_state.is_connecting_allowed
+                    and not self._connection.connection_stopped.is_set()
+                ):
+                    conn_result = self._conn_result
+                    if conn_result is not None and not conn_result.ready():
+                        return conn_result
+                    conn_result = self.handler.async_result()
+                    self._conn_result = conn_result
+                    return conn_result
+        return None
+
+    def _start_connection_locked(self) -> IAsyncResult:
+        """Start handler and connection loop while holding ``_start_lock``."""
+        conn_result = self.handler.async_result()
+        self._conn_result = conn_result
+        handler_started = False
+        try:
+            self.handler.start()
+            handler_started = True
+            self._handler_started = True
+            self._connection.start()
+        except BaseException as exc:
+            try:
+                if handler_started:
+                    try:
+                        self.handler.stop()
+                    finally:
+                        self._handler_started = False
+            finally:
+                if self._conn_result is conn_result:
+                    self._conn_result = None
+                if not conn_result.ready():
+                    conn_result.set_exception(
+                        exc
+                        if isinstance(exc, Exception)
+                        else ConnectionClosedError("Connection start failed")
+                    )
+            raise
+        return conn_result
+
     def start_async(self) -> IAsyncResult:
         """Asynchronously initiate connection to ZK.
 
@@ -948,36 +1097,132 @@ class KazooClient:
                   exception on terminal failure.
 
         """
-        # If we're already connected, return an already-completed result
-        if self._live.is_set():
-            if self._conn_result is None:
-                # Defensive fallback to catch poor mocking in KazooClient
-                # internals (tests or mocks that manually set self._live.set()
-                # without going through start_async()). In production,
-                # self._conn_result is always initialized during start_async()
-                # and should *never* be None while self._live is set.
-                self._conn_result = self.handler.async_result()
-                self._conn_result.set(True)
-            return self._conn_result
+        existing = self._reuse_active_conn_result()
+        if existing is not None:
+            return existing
 
-        if self._conn_result is not None and not self._conn_result.ready():
-            return self._conn_result
+        while True:
+            close_event: Event | None = None
+            do_close = False
+            with self._start_lock:
+                if self._closing_done is not None:
+                    close_event = self._closing_done
+                else:
+                    existing = self._reuse_active_conn_result()
+                    if existing is not None:
+                        return existing
 
-        # Make sure we're safely closed
-        self._safe_close()
+                    if not self._needs_close():
+                        return self._start_connection_locked()
 
-        # We've been asked to connect, clear the stop and our writer
-        # thread indicator
-        self._stopped.clear()
-        self._writer_stopped.clear()
-        self._conn_result = self.handler.async_result()
+                    close_event = self.handler.event_object()
+                    self._closing_done = close_event
+                    do_close = True
 
-        # Start the handler
-        self.handler.start()
+            if not do_close:
+                assert close_event is not None
+                if self._in_handler_worker():
+                    # The closer joins this worker in handler.stop(), so
+                    # waiting for it here would deadlock both.
+                    raise RuntimeError(
+                        "start_async() called from a handler callback while "
+                        "the client is closing"
+                    )
+                close_event.wait()
+                continue
 
-        # Start the connection
-        self._connection.start()
-        return self._conn_result
+            # Clean up any prior session/worker outside _start_lock so
+            # _safe_close() (which may join for up to 10s and invoke
+            # listeners/callbacks) is never called while holding _start_lock.
+            cleared = False
+            try:
+                if not self.is_stopped:
+                    self.send_event(CloseRequested())
+                self._safe_close()
+
+                with self._start_lock:
+                    existing = self._reuse_active_conn_result()
+                    if existing is not None:
+                        if self._closing_done is close_event:
+                            self._closing_done = None
+                            cleared = True
+                        return existing
+                    if (
+                        not self._connection.has_active_routine
+                        and not self._handler_started
+                    ):
+                        if self._closing_done is close_event:
+                            self._closing_done = None
+                            cleared = True
+                        return self._start_connection_locked()
+            finally:
+                try:
+                    if not cleared:
+                        with self._start_lock:
+                            if self._closing_done is close_event:
+                                self._closing_done = None
+                finally:
+                    assert close_event is not None
+                    close_event.set()
+
+    def _close_single_flight(
+        self,
+        *,
+        send_close: bool = True,
+        close_transport: bool = False,
+    ) -> None:
+        """Coordinate stopping the session and handler via ``_closing_done``.
+
+        When *send_close* is ``False``, ``CloseRequested`` is skipped while
+        the client is in ``AuthFailed`` so the terminal auth-failed state is
+        preserved. When *close_transport* is ``True``, transport resources
+        are released under ``_start_lock`` only if the connection remained
+        stopped (avoiding clobbering a concurrent restart or masking
+        ``WriterNotClosedException``).
+        """
+        while True:
+            with self._start_lock:
+                close_event = self._closing_done
+                if close_event is None:
+                    if not self._needs_close():
+                        if (
+                            close_transport
+                            and self._connection.connection_stopped.is_set()
+                        ):
+                            self._connection.close()
+                        return
+                    close_event = self.handler.event_object()
+                    self._closing_done = close_event
+                    break
+            if self._in_handler_worker():
+                # A close is already in progress, and its closer joins this
+                # worker in handler.stop(): waiting would deadlock both.
+                return
+            # Wait for the other close, then re-check: a start_async() that
+            # owned it may have started a new session to stop.
+            close_event.wait()
+
+        try:
+            if (
+                send_close
+                or not isinstance(self._state_machine.state, AuthFailed)
+            ) and not self.is_stopped:
+                self.send_event(CloseRequested())
+            self._safe_close()
+        finally:
+            try:
+                with self._start_lock:
+                    try:
+                        if (
+                            close_transport
+                            and self._connection.connection_stopped.is_set()
+                        ):
+                            self._connection.close()
+                    finally:
+                        if self._closing_done is close_event:
+                            self._closing_done = None
+            finally:
+                close_event.set()
 
     def stop(self) -> None:
         """Gracefully stop this Zookeeper session.
@@ -991,16 +1236,13 @@ class KazooClient:
         on their parents) will be triggered.
 
         """
-        if self._stopped.is_set():
-            return
+        self._close_single_flight(send_close=True, close_transport=False)
 
-        self._stopped.set()
-        self._queue.append((CloseInstance, cast("IAsyncResult", None)))
-        try:
-            if self._connection._write_sock is not None:
-                self._connection._write_sock.send(b"\0")
-        finally:
-            self._safe_close()
+    def _in_handler_worker(self) -> bool:
+        handler = self.handler
+        return (
+            isinstance(handler, _SequentialHandlerBase) and handler.in_worker()
+        )
 
     def restart(self) -> None:
         """Stop and restart the Zookeeper session."""
@@ -1008,14 +1250,100 @@ class KazooClient:
         self.start()
 
     def close(self) -> None:
-        """Free any resources held by the client.
+        """Free any transport resources held by the client.
 
-        This method should be called on a stopped client before it is
-        discarded. Not doing so may result in filehandles being leaked.
+        Releases the wakeup socketpair and selector. This method should
+        be called on a stopped client before it is discarded; call stop()
+        first. Not doing so may result in filehandles being leaked.
 
         .. versionadded:: 1.0
         """
-        self._connection.close()
+        with self._start_lock:
+            self._connection.close()
+
+    @staticmethod
+    def _terminal_call_exception(state: ClientState) -> Exception:
+        """Return the fast-fail exception for a non-accepting state."""
+        if isinstance(state, AuthFailed):
+            return AuthFailedError()
+        if isinstance(state, ExpiredSession):
+            return SessionExpiredError()
+        return ConnectionClosedError("Connection has been closed")
+
+    def _call(
+        self, request: object, async_object: IAsyncResult | None
+    ) -> bool | None:
+        """Ensure the client is in a valid state and put the request
+        in the queue.
+
+        Returns ``False`` when the request was not sent and has been failed
+        locally (either fast-failed before enqueue, or removed from the queue
+        after a concurrent terminal/close transition or wake failure).
+
+        Returns ``None`` when the request remains queued or was already
+        popped/drained by the connection loop (in which case the loop owns
+        resolving or failing ``async_object``).
+        """
+        state = self._state_machine.state
+        if not state.accepts_requests:
+            if async_object is not None:
+                async_object.set_exception(
+                    KazooClient._terminal_call_exception(state)
+                )
+            return False
+
+        self._request_manager.enqueue(request, async_object)
+
+        # Re-check after enqueue so a concurrent stop()/AuthFailed/Expired
+        # transition cannot leave the entry orphaned in the queue.
+        post_state = self._state_machine.state
+        if not post_state.accepts_requests:
+            if self._request_manager.remove_queued(request, async_object):
+                if async_object is not None:
+                    async_object.set_exception(
+                        KazooClient._terminal_call_exception(post_state)
+                    )
+                return False
+            return None
+
+        # Wake connection unconditionally on every enqueue to prevent
+        # lost-wakeup races. If profiling high-throughput workloads
+        # warrants saving send() syscalls, use test-and-set via _wake_lock
+        # (producer acquires non-blocking, consumer releases after
+        # _drain_wakeup).
+        if not self._connection.wake():
+            if self._request_manager.remove_queued(request, async_object):
+                if async_object is not None:
+                    async_object.set_exception(
+                        ConnectionClosedError("Connection has been closed")
+                    )
+                return False
+        return None
+
+    def _call_async(self, request: object) -> IAsyncResult:
+        """Create an async result, enqueue ``request``, and return it."""
+        async_result = self.handler.async_result()
+        self._call(request, async_result)
+        return async_result
+
+    def _call_async_mapped(
+        self, request: object, transform: Callable[[Any], Any]
+    ) -> IAsyncResult:
+        """Enqueue ``request`` and transform its result on completion."""
+        async_result = self.handler.async_result()
+        inner_result = self.handler.async_result()
+
+        @wrap(async_result)
+        def _on_complete(result: IAsyncResult) -> Any:
+            return transform(result.get())
+
+        if self._call(request, inner_result) is False:
+            async_result.set_exception(
+                cast("Exception", inner_result.exception)
+            )
+            return async_result
+        inner_result.rawlink(_on_complete)
+        return async_result
 
     _MAX_COMMAND_RESPONSE_BYTES = 16 * 1024 * 1024
 
@@ -1039,31 +1367,29 @@ class KazooClient:
         if not isinstance(cmd, (bytes, bytearray)):
             raise TypeError("cmd must be bytes or bytearray")
 
-        if not self._live.is_set():
+        state = self._state_machine.state
+        if not (state.is_connected and state.is_connecting_allowed):
             raise ConnectionLoss("No connection to server")
 
-        try:
-            sock_obj = self._connection._socket
-            if sock_obj is None:
-                raise ConnectionLoss("No connection to server")
-            peer = sock_obj.getpeername()[:2]
-        except OSError as exc:
-            raise ConnectionLoss("No connection to server") from exc
+        peer = self._connection.peer_address()
+        if peer is None:
+            raise ConnectionLoss("No connection to server")
 
-        peer_host = peer[0]
+        server_hostname = getattr(state, "host", None) or peer[0]
+        ssl_context: ssl.SSLContext | None = None
+        if self.use_ssl:
+            ssl_context = self._get_ssl_context()
+            if ssl_context is None:
+                raise ConfigurationError(
+                    "TLS is enabled but no SSLContext was created"
+                )
         timeout = self._session_timeout / 1000.0
         deadline = time.monotonic() + timeout
         sock = self.handler.create_connection(
             peer,
-            hostname=peer_host,
             timeout=timeout,
-            use_ssl=self.use_ssl,
-            ca=self.ca,
-            certfile=self.certfile,
-            keyfile=self.keyfile,
-            keyfile_password=self.keyfile_password,
-            verify_certs=self.verify_certs,
-            check_hostname=self.check_hostname,
+            ssl_context=ssl_context,
+            server_hostname=server_hostname,
         )
         try:
             remaining = deadline - time.monotonic()
@@ -1083,7 +1409,7 @@ class KazooClient:
                     break
                 total += len(chunk)
                 if total > self._MAX_COMMAND_RESPONSE_BYTES:
-                    raise KazooException(
+                    raise ReplyTooLargeError(
                         "Command response exceeds maximum size "
                         f"({self._MAX_COMMAND_RESPONSE_BYTES} bytes)"
                     )
@@ -1164,24 +1490,25 @@ class KazooClient:
         _require_str(credential, "credential")
 
         # we need this auth data to re-authenticate on reconnect
-        self.auth_data.add((scheme, credential))
+        with self._auth_lock:
+            self.auth_data.add((scheme, credential))
 
         return self._call_async(Auth(0, scheme, credential))
 
+    def _snapshot_auth_data(self) -> tuple[tuple[str, str], ...]:
+        """Return a consistent snapshot of ``auth_data`` for reconnect."""
+        with self._auth_lock:
+            while True:
+                try:
+                    return tuple(self.auth_data)
+                except RuntimeError:
+                    # External code may mutate client.auth_data directly
+                    # without going through add_auth_async().
+                    continue
+
     def unchroot(self, path: str) -> str:
         """Strip the chroot if applicable from the path."""
-        chroot = self.chroot.rstrip("/")
-        if not chroot:
-            return path
-        if path == chroot:
-            return "/"
-        if (
-            len(path) > len(chroot)
-            and path.startswith(chroot)
-            and path[len(chroot)] == "/"
-        ):
-            return path[len(chroot) :]
-        return path
+        return _unchroot(self.chroot, path)
 
     def sync_async(self, path: str) -> IAsyncResult:
         """Asynchronous sync.
@@ -1191,19 +1518,7 @@ class KazooClient:
         """
         _require_str(path, "path")
 
-        async_result = self.handler.async_result()
-
-        @wrap(async_result)
-        def _sync_completion(result: IAsyncResult) -> str:
-            return self.unchroot(result.get())
-
-        def _do_sync() -> None:
-            result = self.handler.async_result()
-            self._call(Sync(_prefix_root(self.chroot, path)), result)
-            result.rawlink(_sync_completion)
-
-        _do_sync()
-        return async_result
+        return self._call_async(Sync(_prefix_root(self.chroot, path)))
 
     def sync(self, path: str) -> str:
         """Sync, blocks until response is acknowledged.
@@ -1309,7 +1624,7 @@ class KazooClient:
         :param makepath: Whether the path should be created if it
                          doesn't exist.
         :param include_data:
-            Include the :class:`~kazoo.protocol.states.ZnodeStat` of
+            Include the :class:`~kazoo.client.ZnodeStat` of
             the node in addition to its real path. This option changes
             the return value to be a tuple of (path, stat).
         :param container:
@@ -1388,19 +1703,25 @@ class KazooClient:
             The `container` and `ttl` options.
         """
         _require_bool(makepath, "makepath")
-        resolved_acl = _resolve_acl(acl, self.default_acl)
 
         opcode = _create_opcode(
             path,
             value,
-            resolved_acl,
+            acl,
             self.chroot,
             ephemeral,
             sequence,
             include_data,
             container,
             ttl,
+            default_acl=self.default_acl,
         )
+        strip_stat = not include_data and opcode.type != Create.type
+        if not makepath:
+            if not strip_stat:
+                return self._call_async(opcode)
+            return self._call_async_mapped(opcode, lambda res: res[0])
+        resolved_acl = opcode.acl
         async_result = self.handler.async_result()
 
         @capture_exceptions(async_result)
@@ -1415,7 +1736,6 @@ class KazooClient:
                 # KazooClient.create so that it gets set on the correct
                 # async_result object
                 raise cast("Exception", inner_async_result.exception)
-
             inner_async_result.rawlink(create_completion)
 
         @capture_exceptions(async_result)
@@ -1428,16 +1748,12 @@ class KazooClient:
             result: IAsyncResult,
         ) -> str | tuple[str, ZnodeStat] | None:
             try:
-                if opcode.type == Create.type:
-                    return self.unchroot(result.get())
-                new_path, stat = result.get()
-                unchrooted = self.unchroot(new_path)
-                if include_data:
-                    return unchrooted, stat
-                return unchrooted
+                value = result.get()
+                if strip_stat:
+                    new_path, _ = value
+                    return cast("str", new_path)
+                return cast("str | tuple[str, ZnodeStat]", value)
             except NoNodeError:
-                if not makepath:
-                    raise
                 if sequence and path.endswith("/"):
                     parent = path.rstrip("/")
                 else:
@@ -1533,7 +1849,7 @@ class KazooClient:
                       to this path.
         :returns: ZnodeStat of the node if it exists, else None if the
                   node does not exist.
-        :rtype: :class:`~kazoo.protocol.states.ZnodeStat` or `None`.
+        :rtype: :class:`~kazoo.client.ZnodeStat` or `None`.
 
         :raises:
             :exc:`~kazoo.exceptions.ZookeeperError` if the server
@@ -1571,7 +1887,7 @@ class KazooClient:
         :param watch: Optional watch callback to set for future changes
                       to this path.
         :returns:
-            Tuple (value, :class:`~kazoo.protocol.states.ZnodeStat`) of
+            Tuple (value, :class:`~kazoo.client.ZnodeStat`) of
             node.
         :rtype: tuple
 
@@ -1639,7 +1955,7 @@ class KazooClient:
         :param watch: Optional watch callback to set for future changes
                       to this path.
         :param include_data:
-            Include the :class:`~kazoo.protocol.states.ZnodeStat` of
+            Include the :class:`~kazoo.client.ZnodeStat` of
             the node in addition to the children. This option changes
             the return value to be a tuple of (children, stat).
 
@@ -1691,9 +2007,9 @@ class KazooClient:
 
         :param path: Path of the node.
         :returns: The ACL array of the given node and its
-            :class:`~kazoo.protocol.states.ZnodeStat`.
+            :class:`~kazoo.client.ZnodeStat`.
         :rtype: tuple of (:class:`~kazoo.security.ACL` list,
-                :class:`~kazoo.protocol.states.ZnodeStat`)
+                :class:`~kazoo.client.ZnodeStat`)
         :raises:
             :exc:`~kazoo.exceptions.NoNodeError` if the node doesn't
             exist.
@@ -1787,7 +2103,7 @@ class KazooClient:
         :param path: Path of node.
         :param value: New data value.
         :param version: Version of node being updated, or -1.
-        :returns: Updated :class:`~kazoo.protocol.states.ZnodeStat` of
+        :returns: Updated :class:`~kazoo.client.ZnodeStat` of
                   the node.
 
         :raises:
@@ -1954,7 +2270,7 @@ class KazooClient:
                            configuration is no longer current)
         :type from_config: int
         :returns:
-            Tuple (value, :class:`~kazoo.protocol.states.ZnodeStat`) of
+            Tuple (value, :class:`~kazoo.client.ZnodeStat`) of
             node.
         :rtype: tuple
 
@@ -2052,27 +2368,27 @@ class KazooClient:
 
         To remove a persistent watch, use
         :meth:`KazooClient.remove_all_watches` with an argument of
-        :attr:`~kazoo.protocol.states.WatcherType.ANY`.
+        :attr:`~kazoo.client.WatcherType.ANY`.
 
         The `mode` argument determines whether or not the watch is
         recursive.  To set a persistent watch, use
-        :class:`~kazoo.protocol.states.AddWatchMode.PERSISTENT`.  To set a
+        :class:`~kazoo.client.AddWatchMode.PERSISTENT`.  To set a
         persistent recursive watch, use
-        :class:`~kazoo.protocol.states.AddWatchMode.PERSISTENT_RECURSIVE`.
+        :class:`~kazoo.client.AddWatchMode.PERSISTENT_RECURSIVE`.
 
         :param path: Path of node to watch.
         :param watch: Watch callback to set for future changes
         :param mode: The mode to use
-                      (:class:`~kazoo.protocol.states.AddWatchMode.PERSISTENT`
+                      (:class:`~kazoo.client.AddWatchMode.PERSISTENT`
                       or
-                      :class:`~kazoo.protocol.states.AddWatchMode.PERSISTENT_RECURSIVE`).
-        :type mode: :class:`~kazoo.protocol.states.AddWatchMode` | int
+                      :class:`~kazoo.client.AddWatchMode.PERSISTENT_RECURSIVE`).
+        :type mode: :class:`~kazoo.client.AddWatchMode` | int
 
         :raises:
             :exc:`TypeError` if arguments have invalid types.
 
             :exc:`ValueError` if mode is not a valid
-            :class:`~kazoo.protocol.states.AddWatchMode`.
+            :class:`~kazoo.client.AddWatchMode`.
 
             :exc:`~kazoo.exceptions.UnimplementedError` if the connected
             ZooKeeper server does not support persistent watches
@@ -2094,24 +2410,18 @@ class KazooClient:
 
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if not callable(watch):
-            raise TypeError("Invalid type for 'watch' (must be a callable)")
-        if isinstance(mode, bool) or not isinstance(mode, int):
-            raise TypeError("Invalid type for 'mode' (int expected)")
+        _require_str(path, "path")
+        _require_watch(watch, required=True)
+        _require_int(mode, "mode")
         if mode not in (
             AddWatchMode.PERSISTENT,
             AddWatchMode.PERSISTENT_RECURSIVE,
         ):
             raise ValueError("Invalid value for 'mode'")
 
-        async_result = self.handler.async_result()
-        self._call(
-            AddWatch(_prefix_root(self.chroot, path), watch, mode),
-            async_result,
+        return self._call_async(
+            AddWatch(_prefix_root(self.chroot, path), watch, mode)
         )
-        return async_result
 
     def remove_all_watches(
         self,
@@ -2126,22 +2436,22 @@ class KazooClient:
         The `watcher_type` argument specifies which type to use.  It
         may be one of:
 
-        * :attr:`~kazoo.protocol.states.WatcherType.DATA`
-        * :attr:`~kazoo.protocol.states.WatcherType.CHILDREN`
-        * :attr:`~kazoo.protocol.states.WatcherType.ANY`
+        * :attr:`~kazoo.client.WatcherType.DATA`
+        * :attr:`~kazoo.client.WatcherType.CHILDREN`
+        * :attr:`~kazoo.client.WatcherType.ANY`
 
         To remove persistent watches, specify a watcher type of
-        :attr:`~kazoo.protocol.states.WatcherType.ANY`.
+        :attr:`~kazoo.client.WatcherType.ANY`.
 
         :param path: Path of watch to remove.
         :param watcher_type: The type of watch to remove.
-        :type watcher_type: :class:`~kazoo.protocol.states.WatcherType` | int
+        :type watcher_type: :class:`~kazoo.client.WatcherType` | int
 
         :raises:
             :exc:`TypeError` if arguments have invalid types.
 
             :exc:`ValueError` if watcher_type is not a valid
-            :class:`~kazoo.protocol.states.WatcherType`.
+            :class:`~kazoo.client.WatcherType`.
 
             :exc:`~kazoo.exceptions.NoWatcherError` if no watcher exists
             matching the criteria.
@@ -2165,10 +2475,8 @@ class KazooClient:
 
         :rtype: :class:`~kazoo.interfaces.IAsyncResult`
         """
-        if not isinstance(path, str):
-            raise TypeError("Invalid type for 'path' (string expected)")
-        if isinstance(watcher_type, bool) or not isinstance(watcher_type, int):
-            raise TypeError("Invalid type for 'watcher_type' (int expected)")
+        _require_str(path, "path")
+        _require_int(watcher_type, "watcher_type")
         if watcher_type not in (
             WatcherType.ANY,
             WatcherType.CHILDREN,
@@ -2176,12 +2484,9 @@ class KazooClient:
         ):
             raise ValueError("Invalid value for 'watcher_type'")
 
-        async_result = self.handler.async_result()
-        self._call(
-            RemoveWatches(_prefix_root(self.chroot, path), watcher_type),
-            async_result,
+        return self._call_async(
+            RemoveWatches(_prefix_root(self.chroot, path), watcher_type)
         )
-        return async_result
 
 
 class TransactionRequest:
@@ -2233,18 +2538,17 @@ class TransactionRequest:
 
         :returns: None
         """
-        resolved_acl = _resolve_acl(acl, self.client.default_acl)
-
         opcode = _create_opcode(
             path,
             value,
-            resolved_acl,
+            acl,
             self.client.chroot,
             ephemeral,
             sequence,
             include_data,
             container,
             ttl,
+            default_acl=self.client.default_acl,
         )
         self._add(opcode)
         if not include_data and opcode.type != Create.type:
@@ -2298,29 +2602,16 @@ class TransactionRequest:
         if not self._strip_stat_indices:
             return self.client._call_async(Transaction(self.operations))
 
-        async_object = self.client.handler.async_result()
-        inner_result = self.client.handler.async_result()
         strip_indices = frozenset(self._strip_stat_indices)
-
-        @wrap(async_object)
-        def _strip_stat(result: IAsyncResult) -> list[Any]:
-            return [
+        return self.client._call_async_mapped(
+            Transaction(self.operations),
+            lambda responses: [
                 res[0]
                 if idx in strip_indices and isinstance(res, tuple)
                 else res
-                for idx, res in enumerate(result.get())
-            ]
-
-        if (
-            self.client._call(Transaction(self.operations), inner_result)
-            is False
-        ):
-            async_object.set_exception(
-                cast("Exception", inner_result.exception)
-            )
-            return async_object
-        inner_result.rawlink(_strip_stat)
-        return async_object
+                for idx, res in enumerate(responses)
+            ],
+        )
 
     def commit(self) -> list[Any]:
         """Commit the transaction.
@@ -2355,6 +2646,66 @@ class TransactionRequest:
         self.operations.append(request)
 
 
+def _require_str(value: object, name: str) -> None:
+    if not isinstance(value, str):
+        raise TypeError(f"Invalid type for {name!r} (string expected)")
+
+
+def _require_int(value: object, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"Invalid type for {name!r} (int expected)")
+
+
+def _require_bool(value: object, name: str) -> None:
+    if not isinstance(value, bool):
+        raise TypeError(f"Invalid type for {name!r} (bool expected)")
+
+
+def _require_bytes_or_none(value: object, name: str) -> None:
+    if value is not None and not isinstance(value, bytes):
+        raise TypeError(f"Invalid type for {name!r} (must be a byte string)")
+
+
+def _require_watch(watch: object, *, required: bool = False) -> None:
+    if (required or watch is not None) and not callable(watch):
+        raise TypeError("Invalid type for 'watch' (must be a callable)")
+
+
+def _require_positive_int(value: object, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ConfigurationError(f"{name} must be an int greater than 0")
+
+
+def _validate_acl_sequence(acl: object, *, name: str = "acl") -> Sequence[ACL]:
+    if (
+        isinstance(acl, ACL)
+        or not isinstance(acl, (tuple, list))
+        or not all(isinstance(entry, ACL) for entry in acl)
+    ):
+        raise TypeError(
+            f"Invalid type for {name!r} (acl must be a tuple/list of ACL's)"
+        )
+    return acl
+
+
+def _resolve_acl(
+    acl: Sequence[ACL] | None,
+    default_acl: Sequence[ACL] | None = None,
+) -> Sequence[ACL]:
+    """Validate ``acl`` and resolve ``None`` or empty sequences to default."""
+    if acl is not None:
+        validated = _validate_acl_sequence(acl)
+        if validated:
+            return validated
+    if default_acl is not None:
+        validated_default = _validate_acl_sequence(
+            default_acl, name="default_acl"
+        )
+        if validated_default:
+            return validated_default
+    return OPEN_ACL_UNSAFE
+
+
 def _create_opcode(
     path: str,
     value: bytes | None,
@@ -2365,13 +2716,15 @@ def _create_opcode(
     include_data: bool,
     container: bool,
     ttl: int,
+    *,
+    default_acl: Sequence[ACL] | None = None,
 ) -> Create | Create2 | CreateContainer | CreateTTL:
     """Helper function.
     Creates the create OpCode for regular `client.create()` operations as
     well as in a `client.transaction()` context.
     """
     _require_str(path, "path")
-    resolved_acl = _resolve_acl(acl)
+    resolved_acl = _resolve_acl(acl, default_acl)
     _require_bytes_or_none(value, "value")
     _require_bool(ephemeral, "ephemeral")
     _require_bool(sequence, "sequence")
@@ -2408,58 +2761,3 @@ def _create_opcode(
     if include_data:
         return Create2(full_path, value, resolved_acl, flags)
     return Create(full_path, value, resolved_acl, flags)
-
-
-def _require_str(value: object, name: str) -> None:
-    if not isinstance(value, str):
-        raise TypeError(f"Invalid type for {name!r} (string expected)")
-
-
-def _require_int(value: object, name: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"Invalid type for {name!r} (int expected)")
-
-
-def _require_bool(value: object, name: str) -> None:
-    if not isinstance(value, bool):
-        raise TypeError(f"Invalid type for {name!r} (bool expected)")
-
-
-def _require_bytes_or_none(value: object, name: str) -> None:
-    if value is not None and not isinstance(value, bytes):
-        raise TypeError(f"Invalid type for {name!r} (must be a byte string)")
-
-
-def _require_watch(watch: object, *, required: bool = False) -> None:
-    if (required or watch is not None) and not callable(watch):
-        raise TypeError("Invalid type for 'watch' (must be a callable)")
-
-
-def _validate_acl_sequence(acl: object, *, name: str = "acl") -> Sequence[ACL]:
-    if (
-        isinstance(acl, ACL)
-        or not isinstance(acl, (tuple, list))
-        or not all(isinstance(entry, ACL) for entry in acl)
-    ):
-        raise TypeError(
-            f"Invalid type for {name!r} (acl must be a tuple/list of ACL's)"
-        )
-    return acl
-
-
-def _resolve_acl(
-    acl: Sequence[ACL] | None,
-    default_acl: Sequence[ACL] | None = None,
-) -> Sequence[ACL]:
-    """Validate ``acl`` and resolve ``None`` or empty sequences to default."""
-    if acl is not None:
-        validated = _validate_acl_sequence(acl)
-        if validated:
-            return validated
-    if default_acl is not None:
-        validated_default = _validate_acl_sequence(
-            default_acl, name="default_acl"
-        )
-        if validated_default:
-            return validated_default
-    return OPEN_ACL_UNSAFE
