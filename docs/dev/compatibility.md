@@ -34,7 +34,7 @@ These are internal, but in-tree code depends on them. Change them together with 
 
 These are deliberate. Don't revert them by accident, and don't extend them without a `CHANGES.md` entry:
 
-- `ACL`/`Id` are frozen slotted dataclasses, not tuples. Tuple equality and the namedtuple helpers are gone. Sequence access still works but emits `DeprecationWarning`. `Permissions` is an `IntFlag`, and negative perms are rejected.
+- `ACL`/`Id` are frozen slotted dataclasses, not tuples. Tuple equality and the namedtuple helpers are gone. Sequence access still works but emits `DeprecationWarning`. `Permissions` is an `IntFlag`, and negative perms are rejected. `OPEN_ACL_UNSAFE`, `CREATOR_ALL_ACL`, and `READ_ACL_UNSAFE` are immutable `tuple[ACL, ...]` constants, and `kazoo.security` declares `__all__`.
 - `deserialize()` returns `(value, end_offset)`. Several legacy helpers were removed (`read_string`, `write_string`, `CloseInstance`, `PingInstance`, …). `IHandler.select()` was removed.
 - The state machine derives `client.state`, and listeners run off-lock after the transition. `start()` resolves after `CONNECTED`/`LOST` listeners have run.
 - `max_buffer` caps reply size and fails oversize replies with `ReplyTooLargeError`.

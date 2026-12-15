@@ -227,3 +227,52 @@ class TestACL:
         acl_neg = ACL(neg_perm, ident)
         assert isinstance(acl_neg.perms, Permissions)
         assert acl_neg.perms == expected
+
+    def test_default_acl_constants_are_immutable_tuples(self) -> None:
+        from kazoo.security import (
+            ANYONE_ID_UNSAFE,
+            AUTH_IDS,
+            CREATOR_ALL_ACL,
+            OPEN_ACL_UNSAFE,
+            READ_ACL_UNSAFE,
+        )
+
+        assert isinstance(OPEN_ACL_UNSAFE, tuple)
+        assert isinstance(CREATOR_ALL_ACL, tuple)
+        assert isinstance(READ_ACL_UNSAFE, tuple)
+        assert OPEN_ACL_UNSAFE == (ACL(Permissions.ALL, ANYONE_ID_UNSAFE),)
+        assert CREATOR_ALL_ACL == (ACL(Permissions.ALL, AUTH_IDS),)
+        assert READ_ACL_UNSAFE == (ACL(Permissions.READ, ANYONE_ID_UNSAFE),)
+
+    def test_module_all_exports_public_api(self) -> None:
+        import kazoo.security as security
+
+        assert set(security.__all__) == {
+            "ACL",
+            "ANYONE_ID_UNSAFE",
+            "AUTH_IDS",
+            "CREATOR_ALL_ACL",
+            "Id",
+            "OPEN_ACL_UNSAFE",
+            "Permissions",
+            "READ_ACL_UNSAFE",
+            "make_acl",
+            "make_digest_acl",
+            "make_digest_acl_credential",
+        }
+        for name in security.__all__:
+            assert hasattr(security, name)
+
+    def test_acl_repr(self) -> None:
+        from kazoo.security import ANYONE_ID_UNSAFE
+
+        assert (
+            repr(ACL(Permissions.ALL, ANYONE_ID_UNSAFE))
+            == "ACL(perms=31, acl_list=['ALL'], "
+            "id=Id(scheme='world', id='anyone'))"
+        )
+        assert (
+            repr(ACL(Permissions.READ | Permissions.WRITE, ANYONE_ID_UNSAFE))
+            == "ACL(perms=3, acl_list=['READ', 'WRITE'], "
+            "id=Id(scheme='world', id='anyone'))"
+        )
