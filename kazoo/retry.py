@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-import logging
+import copy
+import math
 import random
 import time
 from collections.abc import Callable
 from typing import Any, TypeVar
+
+from typing_extensions import Self
 
 from kazoo.exceptions import (
     ConnectionClosedError,
@@ -13,8 +16,6 @@ from kazoo.exceptions import (
     OperationTimeoutError,
     SessionExpiredError,
 )
-
-log = logging.getLogger(__name__)
 
 
 class ForceRetryError(Exception):
@@ -46,7 +47,7 @@ class KazooRetry:
         self,
         max_tries: int | None = 1,
         delay: float = 0.1,
-        backoff: int = 2,
+        backoff: float = 2,
         max_jitter: float = 0.4,
         max_delay: float = 60.0,
         ignore_expire: bool = True,
@@ -57,14 +58,14 @@ class KazooRetry:
         """Create a :class:`KazooRetry` instance for retrying function
         calls.
 
-        :param max_tries: How many times to retry the command. -1 means
-                          infinite tries.
+        :param max_tries: How many times to retry the command. -1 or None
+                          means infinite tries.
         :param delay: Initial delay between retry attempts.
         :param backoff: Backoff multiplier between retry attempts.
                         Defaults to 2 for exponential backoff.
         :param max_jitter: Percentage of jitter to apply to each retry's delay
-                           to ensure all clients to do not hammer the server
-                           at the same time. Between 0.0 and 1.0.
+                           to ensure all clients do not hammer the server at
+                           the same time. Between 0.0 and 1.0.
         :param max_delay: Maximum delay in seconds, regardless of other
                           backoff settings. Defaults to one minute.
         :param ignore_expire:
@@ -77,14 +78,51 @@ class KazooRetry:
             between retries.
 
         """
+        if max_tries is not None:
+            if isinstance(max_tries, bool) or not isinstance(max_tries, int):
+                raise TypeError(
+                    "max_tries must be None, -1, or a non-negative int"
+                )
+            if max_tries < -1:
+                raise ValueError(
+                    "max_tries must be None, -1, or a non-negative int"
+                )
+        for name, value in (
+            ("delay", delay),
+            ("backoff", backoff),
+            ("max_delay", max_delay),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError(f"{name} must be a non-negative number")
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(
+                    f"{name} must be a finite non-negative number"
+                )
+        if isinstance(max_jitter, bool) or not isinstance(
+            max_jitter, (int, float)
+        ):
+            raise TypeError("max_jitter must be a finite number")
+        if not math.isfinite(max_jitter):
+            raise ValueError("max_jitter must be a finite number")
+        if deadline is not None:
+            if isinstance(deadline, bool) or not isinstance(
+                deadline, (int, float)
+            ):
+                raise TypeError(
+                    "deadline must be None or a non-negative number"
+                )
+            if not math.isfinite(deadline) or deadline < 0:
+                raise ValueError(
+                    "deadline must be a finite non-negative number"
+                )
         self.max_tries = max_tries
         self.delay = delay
         self.backoff = backoff
-        # Ensure max_jitter is in (0, 1)
-        self.max_jitter = max(min(max_jitter, 1.0), 0.0)
+        # Ensure max_jitter is in [0.0, 1.0]
+        self.max_jitter = max(min(float(max_jitter), 1.0), 0.0)
         self.max_delay = float(max_delay)
         self._attempts = 0
-        self._cur_delay = delay
+        self._cur_delay: float = float(delay)
         self.deadline = deadline
         self._cur_stoptime: float | None = None
         self.sleep_func = sleep_func
@@ -98,22 +136,13 @@ class KazooRetry:
     def reset(self) -> None:
         """Reset the attempt counter"""
         self._attempts = 0
-        self._cur_delay = self.delay
+        self._cur_delay = float(self.delay)
         self._cur_stoptime = None
 
-    def copy(self) -> KazooRetry:
+    def copy(self) -> Self:
         """Return a clone of this retry manager"""
-        obj = KazooRetry(
-            max_tries=self.max_tries,
-            delay=self.delay,
-            backoff=self.backoff,
-            max_jitter=self.max_jitter,
-            max_delay=self.max_delay,
-            sleep_func=self.sleep_func,
-            deadline=self.deadline,
-            interrupt=self.interrupt,
-        )
-        obj.retry_exceptions = self.retry_exceptions
+        obj = copy.copy(self)
+        obj.reset()
         return obj
 
     def __call__(
@@ -136,31 +165,41 @@ class KazooRetry:
 
         """
         self.reset()
+        if self.deadline is not None:
+            self._cur_stoptime = time.monotonic() + self.deadline
 
         while True:
             try:
-                if self.deadline is not None and self._cur_stoptime is None:
-                    self._cur_stoptime = time.monotonic() + self.deadline
                 return func(*args, **kwargs)
             except ConnectionClosedError:
                 raise
             except self.retry_exceptions:
                 self._attempts += 1
-                # Note: max_tries == -1 means infinite tries.
-                if self._attempts == self.max_tries:
+                # Note: max_tries == -1 or None means infinite tries.
+                if (
+                    self.max_tries is not None
+                    and self.max_tries >= 0
+                    and self._attempts >= self.max_tries
+                ):
                     raise RetryFailedError("Too many retry attempts")
                 jitter = random.uniform(
                     1.0 - self.max_jitter, 1.0 + self.max_jitter
                 )
-                sleeptime = self._cur_delay * jitter
+                sleeptime = min(self._cur_delay * jitter, self.max_delay)
 
-                if (
-                    self._cur_stoptime is not None
-                    and time.monotonic() + sleeptime >= self._cur_stoptime
-                ):
-                    raise RetryFailedError("Exceeded retry deadline")
+                if self.deadline is not None:
+                    now = time.monotonic()
+                    if self._cur_stoptime is None:
+                        # func() called reset() (e.g., after establishing a
+                        # session); start a fresh deadline window for this
+                        # retry sequence.
+                        self._cur_stoptime = now + self.deadline
+                    if now + sleeptime >= self._cur_stoptime:
+                        raise RetryFailedError("Exceeded retry deadline")
 
-                if self.interrupt:
+                if self.interrupt is not None:
+                    if self.interrupt():
+                        raise InterruptedError()
                     remain_time = sleeptime
                     while remain_time > 0:
                         # Break the time period down and sleep for no
@@ -171,4 +210,6 @@ class KazooRetry:
                             raise InterruptedError()
                 else:
                     self.sleep_func(sleeptime)
-                self._cur_delay = min(sleeptime * self.backoff, self.max_delay)
+                self._cur_delay = min(
+                    float(self._cur_delay) * self.backoff, self.max_delay
+                )
