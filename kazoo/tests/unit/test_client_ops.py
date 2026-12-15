@@ -389,7 +389,7 @@ class TestACLs:
         )
 
         acls, stat = client.get_acls("/secret")
-        assert acls == READ_ACL_UNSAFE
+        assert acls == list(READ_ACL_UNSAFE)
         assert stat == DUMMY_STAT
 
         new_acls = (ACL(1, Id("world", "anyone")),)
