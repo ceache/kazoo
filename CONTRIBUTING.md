@@ -51,7 +51,7 @@ If you want to run your tests outside `tox`, you can do one of the following:
 ```bash
 python -m venv venv
 source venv/bin/activate
-pip install --upgrade pip setuptools wheel tox
+pip install --upgrade pip tox
 pip install -e .
 ```
 
