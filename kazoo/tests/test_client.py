@@ -1450,3 +1450,35 @@ class TestReconfig(KazooTestCase):
             self.client.reconfig(
                 joining="some thing", leaving=None, new_members=None
             )
+
+
+def test_recipe_bindings_are_class_descriptors_without_instance_cycles() -> (
+    None
+):
+    from kazoo.recipe.lock import Lock
+
+    assert KazooClient.Lock is Lock
+    client = KazooClient()
+    for name in (
+        "Barrier",
+        "Counter",
+        "DoubleBarrier",
+        "ChildrenWatch",
+        "DataWatch",
+        "Election",
+        "NonBlockingLease",
+        "MultiNonBlockingLease",
+        "Lock",
+        "ReadLock",
+        "WriteLock",
+        "Party",
+        "Queue",
+        "LockingQueue",
+        "SetPartitioner",
+        "Semaphore",
+        "ShallowParty",
+    ):
+        assert name not in client.__dict__
+    lock = client.Lock("/example")
+    assert isinstance(lock, Lock)
+    assert lock.client is client

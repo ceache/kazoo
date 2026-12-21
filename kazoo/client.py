@@ -10,7 +10,17 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Sequence
 from functools import partial
 from os.path import split
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Concatenate,
+    Generic,
+    Literal,
+    TypedDict,
+    TypeVar,
+    cast,
+    overload,
+)
 
 from typing_extensions import ParamSpec, Unpack, deprecated
 
@@ -132,6 +142,47 @@ class KazooRetryParams(TypedDict, total=False):
     interrupt: Callable[[], bool]
 
 
+_RecipeP = ParamSpec("_RecipeP")
+_RecipeR = TypeVar("_RecipeR")
+
+
+class _RecipeBinding(Generic[_RecipeP, _RecipeR]):
+    """Descriptor binding a recipe class to a ``KazooClient`` instance.
+
+    Avoids allocating 18 ``functools.partial`` objects (and reference cycles)
+    on every ``KazooClient.__init__``.
+    """
+
+    __slots__ = ("_recipe",)
+
+    def __init__(
+        self, recipe: Callable[Concatenate[KazooClient, _RecipeP], _RecipeR]
+    ) -> None:
+        self._recipe = recipe
+
+    @overload
+    def __get__(
+        self, obj: None, objtype: type[KazooClient] | None = None
+    ) -> Callable[Concatenate[KazooClient, _RecipeP], _RecipeR]: ...
+
+    @overload
+    def __get__(
+        self, obj: KazooClient, objtype: type[KazooClient] | None = None
+    ) -> Callable[_RecipeP, _RecipeR]: ...
+
+    def __get__(
+        self,
+        obj: KazooClient | None,
+        objtype: type[KazooClient] | None = None,
+    ) -> (
+        Callable[Concatenate[KazooClient, _RecipeP], _RecipeR]
+        | Callable[_RecipeP, _RecipeR]
+    ):
+        if obj is None:
+            return self._recipe
+        return partial(self._recipe, obj)
+
+
 class KazooClient:
     """An Apache Zookeeper Python client supporting alternate callback
     handlers and high-level functionality.
@@ -142,6 +193,24 @@ class KazooClient:
     :class:`~kazoo.protocol.states.WatchedEvent` instance.
 
     """
+
+    Barrier = _RecipeBinding(Barrier)
+    Counter = _RecipeBinding(Counter)
+    DoubleBarrier = _RecipeBinding(DoubleBarrier)
+    ChildrenWatch = _RecipeBinding(ChildrenWatch)
+    DataWatch = _RecipeBinding(DataWatch)
+    Election = _RecipeBinding(Election)
+    NonBlockingLease = _RecipeBinding(NonBlockingLease)
+    MultiNonBlockingLease = _RecipeBinding(MultiNonBlockingLease)
+    Lock = _RecipeBinding(Lock)
+    ReadLock = _RecipeBinding(ReadLock)
+    WriteLock = _RecipeBinding(WriteLock)
+    Party = _RecipeBinding(Party)
+    Queue = _RecipeBinding(Queue)
+    LockingQueue = _RecipeBinding(LockingQueue)
+    SetPartitioner = _RecipeBinding(SetPartitioner)
+    Semaphore = _RecipeBinding(Semaphore)
+    ShallowParty = _RecipeBinding(ShallowParty)
 
     @overload
     def __init__(
@@ -513,24 +582,6 @@ class KazooClient:
         # code rearranging to be more mypy friendly but this is the least
         # invasive way to do it for now
         self.retry = _retry  # type: ignore[assignment]
-
-        self.Barrier = partial(Barrier, self)
-        self.Counter = partial(Counter, self)
-        self.DoubleBarrier = partial(DoubleBarrier, self)
-        self.ChildrenWatch = partial(ChildrenWatch, self)
-        self.DataWatch = partial(DataWatch, self)
-        self.Election = partial(Election, self)
-        self.NonBlockingLease = partial(NonBlockingLease, self)
-        self.MultiNonBlockingLease = partial(MultiNonBlockingLease, self)
-        self.Lock = partial(Lock, self)
-        self.ReadLock = partial(ReadLock, self)
-        self.WriteLock = partial(WriteLock, self)
-        self.Party = partial(Party, self)
-        self.Queue = partial(Queue, self)
-        self.LockingQueue = partial(LockingQueue, self)
-        self.SetPartitioner = partial(SetPartitioner, self)
-        self.Semaphore = partial(Semaphore, self)
-        self.ShallowParty = partial(ShallowParty, self)
 
         # If we got any unhandled keywords, complain like Python would
         if kwargs:
