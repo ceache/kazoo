@@ -13,7 +13,7 @@ Kazoo features:
 * Unified asynchronous API for use with greenlets or threads
 * Support for `gevent`_ >= 1.2
 * Support for `eventlet`_
-* Support for Zookeeper 3.3, 3.4, and 3.5 servers
+* Support for ZooKeeper 3.7, 3.8, and 3.9 servers
 * Integrated testing helpers for Zookeeper clusters
 * Pure-Python based implementation of the wire protocol, avoiding all the
   memory leaks, lacking features, and debugging madness of the C library
@@ -65,9 +65,6 @@ Bugs/Support
 Bugs should be reported on the `kazoo github issue tracker
 <https://github.com/python-zk/kazoo/issues>`_.
 
-The developers of ``kazoo`` can frequently be found on the Freenode IRC
-network in the `\#zookeeper`_ channel.
-
 For general discussions and support questions, please use the
 `python-zk <https://groups.google.com/forum/#!forum/python-zk>`_ mailing list
 hosted on Google Groups.
@@ -98,13 +95,12 @@ the open-source community has been merged with code from `Mozilla`_ and the
 dozen contributors from a variety of companies (twitter, mozilla, yahoo! and
 others).
 
-.. _Apache Zookeeper: http://zookeeper.apache.org/
+.. _Apache Zookeeper: https://zookeeper.apache.org/
 .. _Zookeeper Programmers Guide: https://zookeeper.apache.org/doc/current/zookeeperProgrammers.html
 .. _Zookeeper Recipes: http://zookeeper.apache.org/doc/current/recipes.html#sc_recoverableSharedLocks
-.. _Nimbus Project: http://www.nimbusproject.org/
-.. _Zope Corporation: http://zope.com/
-.. _Mozilla: http://www.mozilla.org/
+.. _Nimbus Project: https://www.nimbusproject.org/
+.. _Zope Corporation: https://zope.com/
+.. _Mozilla: https://www.mozilla.org/
 .. _Netflix Curator: https://github.com/Netflix/curator
-.. _gevent: http://gevent.org/
-.. _eventlet: http://eventlet.net/
-.. _\#zookeeper: irc://chat.freenode.net/zookeeper
+.. _gevent: https://gevent.org/
+.. _eventlet: https://eventlet.net/
