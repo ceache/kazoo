@@ -16,6 +16,16 @@ Public API
 
     .. autofunction:: make_digest_acl
 
+    .. autodata:: OPEN_ACL_UNSAFE
+
+    .. autodata:: CREATOR_ALL_ACL
+
+    .. autodata:: READ_ACL_UNSAFE
+
+    .. autodata:: ANYONE_ID_UNSAFE
+
+    .. autodata:: AUTH_IDS
+
 Private API
 +++++++++++
 

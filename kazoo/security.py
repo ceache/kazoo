@@ -11,6 +11,20 @@ from typing import Any
 
 from typing_extensions import deprecated
 
+__all__ = (
+    "ACL",
+    "ANYONE_ID_UNSAFE",
+    "AUTH_IDS",
+    "CREATOR_ALL_ACL",
+    "Id",
+    "OPEN_ACL_UNSAFE",
+    "Permissions",
+    "READ_ACL_UNSAFE",
+    "make_acl",
+    "make_digest_acl",
+    "make_digest_acl_credential",
+)
+
 
 class Permissions(enum.IntFlag):
     NONE = 0
@@ -135,10 +149,9 @@ class ACL:
         return self._acl_list
 
     def __repr__(self) -> str:
-        return "ACL(perms=%d, acl_list=%s, id=%r)" % (
-            self.perms,
-            self._acl_list,
-            self.id,
+        return (
+            f"ACL(perms={self.perms:d}, "
+            f"acl_list={self._acl_list}, id={self.id!r})"
         )
 
 
@@ -147,9 +160,9 @@ ANYONE_ID_UNSAFE = Id(scheme="world", id="anyone")
 AUTH_IDS = Id(scheme="auth", id="")
 
 # Shortcuts for common ACLs
-OPEN_ACL_UNSAFE = [ACL(Permissions.ALL, ANYONE_ID_UNSAFE)]
-CREATOR_ALL_ACL = [ACL(Permissions.ALL, AUTH_IDS)]
-READ_ACL_UNSAFE = [ACL(Permissions.READ, ANYONE_ID_UNSAFE)]
+OPEN_ACL_UNSAFE: tuple[ACL, ...] = (ACL(Permissions.ALL, ANYONE_ID_UNSAFE),)
+CREATOR_ALL_ACL: tuple[ACL, ...] = (ACL(Permissions.ALL, AUTH_IDS),)
+READ_ACL_UNSAFE: tuple[ACL, ...] = (ACL(Permissions.READ, ANYONE_ID_UNSAFE),)
 
 
 def make_digest_acl_credential(username: str, password: str) -> str:
