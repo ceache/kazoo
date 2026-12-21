@@ -10,6 +10,7 @@
   * `ACL` and `Id` no longer compare equal to plain tuples (`ACL(perms, id) == (perms, id)` is now `False`), `isinstance(acl, tuple)` is `False`, and the `NamedTuple` helpers (`_asdict`, `_replace`, `_fields`) are gone.
   * `ACL.acl_list` is deprecated and emits `DeprecationWarning`; inspect `.perms` with `Permissions` flags instead.
   * `Permissions` is now an `enum.IntFlag`.
+  * `OPEN_ACL_UNSAFE`, `CREATOR_ALL_ACL`, and `READ_ACL_UNSAFE` are now immutable `tuple[ACL, ...]` constants (previously mutable `list[ACL]`), and `kazoo.security` declares `__all__`. Code that compares them directly against `list[ACL]` from `get_acls()` or concatenates them with a `list` should convert with `list(...)` or `[*OPEN_ACL_UNSAFE, ...]`.
 * **exceptions:**
   * Unified timeout handling onto `KazooTimeoutError(KazooException, TimeoutError)` in `kazoo.exceptions` across threading, gevent, and eventlet handlers (replacing `kazoo.handlers.threading.KazooTimeoutError`, `gevent.Timeout`, and `kazoo.handlers.eventlet.TimeoutError`, and removing `handler.timeout_exception`). Callers that previously caught `kazoo.handlers.threading.KazooTimeoutError`, `gevent.Timeout`, or `kazoo.handlers.eventlet.TimeoutError` from `KazooClient.start()` or `IAsyncResult.get()` should catch `kazoo.exceptions.KazooTimeoutError`; because it subclasses `TimeoutError` (`OSError`), `except OSError:` around `start()`/`get()` now also catches timeouts.
 * **retry:**
