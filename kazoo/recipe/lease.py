@@ -101,6 +101,7 @@ class NonBlockingLease:
                 now = utcnow()
                 if client.exists(holder_path):
                     raw, _ = client.get(holder_path)
+                    assert raw is not None
                     data = self._decode(raw)
                     if data["version"] != self._version:
                         # We need an upgrade, let someone else take the lease

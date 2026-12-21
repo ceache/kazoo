@@ -898,7 +898,7 @@ class KazooClient:
         self._connection.close()
 
     def command(self, cmd: bytes = b"ruok") -> str:
-        """Sent a management command to the current ZK server.
+        """Send a management command to the current ZK server.
 
         Examples are `ruok`, `envi` or `stat`.
 
@@ -995,8 +995,8 @@ class KazooClient:
                 # mypy doesn't recognise that _is_valid guarantees this
                 return version  # type: ignore[return-value]
         raise KazooException(
-            "Unable to fetch useable server"
-            " version after trying %s times" % (1 + max(0, retries))
+            "Unable to fetch usable server"
+            f" version after trying {1 + max(0, retries)} times"
         )
 
     def add_auth(self, scheme: str, credential: str) -> bool:
@@ -1434,7 +1434,7 @@ class KazooClient:
 
     def get(
         self, path: str, watch: WatchFunc | None = None
-    ) -> tuple[bytes, ZnodeStat]:
+    ) -> tuple[bytes | None, ZnodeStat]:
         """Get the value of a node.
 
         If a watch is provided, it will be left on the node with the
@@ -1458,7 +1458,8 @@ class KazooClient:
 
         """
         return cast(
-            "tuple[bytes, ZnodeStat]", self.get_async(path, watch=watch).get()
+            "tuple[bytes | None, ZnodeStat]",
+            self.get_async(path, watch=watch).get(),
         )
 
     def get_async(
@@ -1829,7 +1830,7 @@ class KazooClient:
         leaving: str | None,
         new_members: str | None,
         from_config: int = -1,
-    ) -> tuple[bytes, ZnodeStat]:
+    ) -> tuple[bytes | None, ZnodeStat]:
         """Reconfig a cluster.
 
         This call will succeed if the cluster was reconfigured accordingly.
@@ -1868,8 +1869,8 @@ class KazooClient:
             # now do a full change of the cluster (non-incremental)
             new = [
               'server.100=10.0.0.10:2889:3888:observer;0.0.0.0:2181',
-              'server.100=10.0.0.11:2889:3888:observer;0.0.0.0:2181',
-              'server.100=10.0.0.12:2889:3888:observer;0.0.0.0:2181',
+              'server.101=10.0.0.11:2889:3888:observer;0.0.0.0:2181',
+              'server.102=10.0.0.12:2889:3888:observer;0.0.0.0:2181',
             ]
             data, _ = zk.reconfig(
               joining=None, leaving=None, new_members=','.join(new))
@@ -1900,7 +1901,7 @@ class KazooClient:
         result = self.reconfig_async(
             joining, leaving, new_members, from_config
         )
-        return cast("tuple[bytes, ZnodeStat]", result.get())
+        return cast("tuple[bytes | None, ZnodeStat]", result.get())
 
     def reconfig_async(
         self,

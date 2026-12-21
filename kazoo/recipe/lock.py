@@ -580,6 +580,8 @@ class Semaphore:
         if result is True:
             # node did already exist
             data, _ = self.client.get(self.path)
+            if data is None:
+                return
             try:
                 leases = int(data.decode("utf-8"))
             except (ValueError, TypeError):
@@ -772,7 +774,9 @@ class Semaphore:
         for child in children:
             try:
                 data, stat = self.client.get(self.path + "/" + child)
-                lease_holders.append(data.decode("utf-8"))
+                lease_holders.append(
+                    "" if data is None else data.decode("utf-8")
+                )
             except NoNodeError:  # pragma: nocover
                 pass
         return lease_holders
