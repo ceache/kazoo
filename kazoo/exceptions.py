@@ -84,7 +84,7 @@ def _zookeeper_exception(
 
 @_zookeeper_exception(0)
 class RolledBackError(ZookeeperError):
-    pass
+    """Operation was rolled back as part of a failed transaction."""
 
 
 @_zookeeper_exception(-1)
@@ -156,7 +156,7 @@ class APIError(ZookeeperError):
     """API errors.
     This is never thrown by the server, it shouldn't be used other than to
     indicate a range. Specifically error codes greater than this value are API
-    errors (while values less than this indicate a system error.
+    errors (while values less than this indicate a system error).
     """
 
 
