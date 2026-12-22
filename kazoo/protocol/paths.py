@@ -47,6 +47,23 @@ def basename(p: str) -> str:
 
 def _prefix_root(root: str, path: str, trailing: bool = False) -> str:
     """Prepend a root to a path."""
+    if (
+        path.startswith("/")
+        and "//" not in path
+        and "/." not in path
+        and (trailing is True or path == "/" or not path.endswith("/"))
+    ):
+        if not root:
+            return path
+        if (
+            root.startswith("/")
+            and not root.endswith("/")
+            and "//" not in root
+            and "/." not in root
+        ):
+            if path == "/":
+                return root + "/" if trailing is True else root
+            return root + path
     return normpath(
         join(_norm_root(root), path.lstrip("/")), trailing=trailing
     )

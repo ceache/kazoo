@@ -20,6 +20,8 @@ def test_invalid_handler() -> None:
 
 def test_chroot() -> None:
     assert KazooClient(hosts="127.0.0.1:2181/").chroot == ""
+    assert KazooClient(hosts=["127.0.0.1:2181", "/"]).chroot == ""
+    assert KazooClient(hosts=["127.0.0.1:2181", "//"]).chroot == ""
     assert KazooClient(hosts="127.0.0.1:2181/a").chroot == "/a"
     assert KazooClient(hosts="127.0.0.1/a").chroot == "/a"
     assert KazooClient(hosts="127.0.0.1/a/b").chroot == "/a/b"
@@ -55,6 +57,27 @@ def test_set_hosts_atomic_on_error() -> None:
     assert client.hosts == [("127.0.0.2", 2182)]
     assert client.chroot == "/app"
     assert client.randomize_hosts is False
+
+
+def test_set_hosts_root_chroot_normalization() -> None:
+    client = KazooClient(hosts=["127.0.0.1:2181", "/"])
+    assert client.chroot == ""
+    assert client.unchroot("/a/b") == "/a/b"
+
+    client.set_hosts("127.0.0.1:2181/")
+    assert client.chroot == ""
+    assert client.hosts == [("127.0.0.1", 2181)]
+
+    client.set_hosts(["127.0.0.2:2181", "/"])
+    assert client.chroot == ""
+    assert client.hosts == [("127.0.0.2", 2181)]
+
+    chrooted = KazooClient(hosts="127.0.0.1:2181/app")
+    assert chrooted.unchroot("/app2/node") == "/app2/node"
+    with pytest.raises(ConfigurationError):
+        chrooted.set_hosts("127.0.0.1:2181/")
+    with pytest.raises(ConfigurationError):
+        chrooted.set_hosts(["127.0.0.1:2181", "/"])
 
 
 def test_connection_timeout() -> None:
