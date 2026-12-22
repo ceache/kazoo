@@ -61,13 +61,16 @@ def test_another_invalid_hostname() -> None:
 
 
 def test_retry_options_dict() -> None:
-    client = KazooClient(
-        command_retry=dict(max_tries=99), connection_retry=dict(delay=99)
-    )
+    cmd_opts = {"max_tries": 99}
+    conn_opts = {"delay": 99}
+    client = KazooClient(command_retry=cmd_opts, connection_retry=conn_opts)
     assert isinstance(client._conn_retry, KazooRetry)
     assert isinstance(client._retry, KazooRetry)
     assert client._retry.max_tries == 99
     assert client._conn_retry.delay == 99
+    # Caller dicts must not be mutated (e.g. by injecting sleep_func).
+    assert "sleep_func" not in cmd_opts
+    assert "sleep_func" not in conn_opts
 
 
 def test_constructor_concurrent_request_limit_validation() -> None:
@@ -100,3 +103,151 @@ def test_reset_watchers_clears_persistent_watchers() -> None:
 
     assert len(client._persistent_watchers) == 0
     assert len(client._persistent_recursive_watchers) == 0
+
+
+def test_retry_options_dict_with_custom_sleep_func_handler() -> None:
+    from types import MappingProxyType
+
+    from kazoo.handlers.threading import SequentialThreadingHandler
+
+    def custom_sleep(_seconds: float) -> None:
+        pass
+
+    handler = SequentialThreadingHandler()
+    handler.sleep_func = custom_sleep  # type: ignore[assignment]
+
+    cmd_opts = {"max_tries": 7}
+    conn_opts = MappingProxyType({"delay": 0.5})
+    client = KazooClient(
+        handler=handler,
+        command_retry=cmd_opts,
+        connection_retry=conn_opts,  # type: ignore[arg-type]
+    )
+    assert client._retry.max_tries == 7
+    assert client._retry.sleep_func is custom_sleep
+    assert client._conn_retry.delay == 0.5
+    assert client._conn_retry.sleep_func is custom_sleep
+    assert "sleep_func" not in cmd_opts
+
+    # Explicit mismatched sleep_func inside dict is still rejected.
+    with pytest.raises(ConfigurationError, match="sleep func"):
+        KazooClient(
+            handler=handler,
+            command_retry={"max_tries": 3, "sleep_func": lambda _s: None},
+        )
+    with pytest.raises(ConfigurationError, match="sleep func"):
+        KazooClient(
+            handler=handler,
+            connection_retry={"max_tries": 3, "sleep_func": lambda _s: None},
+        )
+
+
+def test_retry_options_dict_gevent_and_eventlet() -> None:
+    gevent_mod = pytest.importorskip("kazoo.handlers.gevent")
+    g_handler = gevent_mod.SequentialGeventHandler()
+    g_client = KazooClient(
+        handler=g_handler,
+        connection_retry={"max_tries": 3},
+        command_retry={"max_tries": 4},
+    )
+    assert g_client._conn_retry.sleep_func == g_handler.sleep_func
+    assert g_client._retry.sleep_func == g_handler.sleep_func
+
+    eventlet_mod = pytest.importorskip("kazoo.handlers.eventlet")
+    e_handler = eventlet_mod.SequentialEventletHandler()
+    e_client = KazooClient(
+        handler=e_handler,
+        connection_retry={"max_tries": 3},
+        command_retry={"max_tries": 4},
+    )
+    assert e_client._conn_retry.sleep_func == e_handler.sleep_func
+    assert e_client._retry.sleep_func == e_handler.sleep_func
+
+
+def test_retry_subclass_preserved() -> None:
+    from kazoo.handlers.threading import SequentialThreadingHandler
+
+    class CustomRetry(KazooRetry):
+        def copy(self) -> CustomRetry:
+            return CustomRetry(
+                max_tries=self.max_tries,
+                delay=self.delay,
+                backoff=self.backoff,
+                max_jitter=self.max_jitter,
+                max_delay=self.max_delay,
+                sleep_func=self.sleep_func,
+                deadline=self.deadline,
+                interrupt=self.interrupt,
+            )
+
+    handler = SequentialThreadingHandler()
+    conn_retry = CustomRetry(max_tries=2, sleep_func=handler.sleep_func)
+    cmd_retry = CustomRetry(max_tries=5, sleep_func=handler.sleep_func)
+    client = KazooClient(
+        handler=handler,
+        connection_retry=conn_retry,
+        command_retry=cmd_retry,
+    )
+    assert client._conn_retry is conn_retry
+    assert client._retry is cmd_retry
+
+    # Subclass with mismatched sleep_func is rejected.
+    bad_retry = CustomRetry(max_tries=2, sleep_func=lambda _s: None)
+    with pytest.raises(ConfigurationError, match="sleep func"):
+        KazooClient(handler=handler, connection_retry=bad_retry)
+    with pytest.raises(ConfigurationError, match="sleep func"):
+        KazooClient(handler=handler, command_retry=bad_retry)
+
+
+@pytest.mark.parametrize("bad_value", ["junk", 5, [1, 2], object()])
+def test_retry_invalid_types_raise_configuration_error(
+    bad_value: object,
+) -> None:
+    with pytest.raises(ConfigurationError, match="command_retry"):
+        KazooClient(command_retry=bad_value)  # type: ignore[arg-type]
+    with pytest.raises(ConfigurationError, match="connection_retry"):
+        KazooClient(connection_retry=bad_value)  # type: ignore[arg-type]
+
+
+def test_retry_conflicting_legacy_kwargs() -> None:
+    # Conflicting legacy kwargs when both retry policies are specified must
+    # raise ConfigurationError rather than a misleading TypeError.
+    with pytest.raises(ConfigurationError, match="max_retries"):
+        KazooClient(
+            connection_retry={"max_tries": 2},
+            command_retry={"max_tries": 3},
+            max_retries=5,
+        )
+
+    # Legacy kwargs still apply to whichever policy is left unspecified.
+    with pytest.deprecated_call():
+        client = KazooClient(
+            connection_retry={"max_tries": 2},
+            max_retries=5,
+        )
+    assert client._conn_retry.max_tries == 2
+    assert client._retry.max_tries == 5
+
+    # Truly unknown kwargs still raise TypeError.
+    with pytest.raises(TypeError, match="unexpected keyword arguments"):
+        KazooClient(not_a_real_param=123)  # type: ignore[call-overload]
+
+
+def test_retry_is_normal_method() -> None:
+    from kazoo.exceptions import ConnectionLoss
+
+    assert callable(KazooClient.retry)
+    client = KazooClient(command_retry={"max_tries": 3, "delay": 0})
+    assert "retry" not in client.__dict__
+
+    attempts = 0
+
+    def flaky(val: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 2:
+            raise ConnectionLoss()
+        return val
+
+    assert client.retry(flaky, "ok") == "ok"
+    assert attempts == 2

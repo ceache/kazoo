@@ -7,7 +7,7 @@ import logging
 import re
 import warnings
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from os.path import split
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast, overload
@@ -113,9 +113,9 @@ _RETRY_COMPAT_MAPPING = dict(
 
 
 class LegacyRetryParams(TypedDict, total=False):
-    max_retries: int
+    max_retries: int | None
     retry_delay: float
-    retry_backoff: int
+    retry_backoff: float
     retry_max_delay: float
 
 
@@ -130,15 +130,15 @@ GenericArgs = ParamSpec("GenericArgs")
 
 # Kazoo retry parameters
 class KazooRetryParams(TypedDict, total=False):
-    max_tries: int
+    max_tries: int | None
     delay: float
-    backoff: int
+    backoff: float
     max_jitter: float
     max_delay: float
     ignore_expire: bool
     sleep_func: Callable[[float], None]
-    deadline: float
-    interrupt: Callable[[], bool]
+    deadline: float | None
+    interrupt: Callable[[], bool] | None
 
 
 class KazooClient:
@@ -424,73 +424,10 @@ class KazooClient:
         self._conn_result: IAsyncResult | None = None
         self._auth_error: Exception | None = None
 
-        # FIXME This is kind of gross but we need to set these to something so
-        # that the type checker will understand that they are set by the time
-        # they are used and that they have the right type.
-        # We would do better to use a few variables/functions instead of
-        # overloading self.retry but this is a bit less invasive to the code
-        # and the type checker can understand it with a few hacks
-        self.retry: KazooRetry = None  # type: ignore[assignment]
-        self._conn_retry: KazooRetry = None  # type: ignore[assignment]
-
-        if type(connection_retry) is dict:
-            self._conn_retry = KazooRetry(**connection_retry)
-        elif type(connection_retry) is KazooRetry:
-            self._conn_retry = connection_retry
-
-        if type(command_retry) is dict:
-            self.retry = KazooRetry(**command_retry)
-        elif type(command_retry) is KazooRetry:
-            self.retry = command_retry
-
-        if type(self._conn_retry) is KazooRetry:
-            if self.handler.sleep_func != self._conn_retry.sleep_func:
-                raise ConfigurationError(
-                    "Retry handler and event handler "
-                    " must use the same sleep func"
-                )
-
-        if type(self.retry) is KazooRetry:
-            if self.handler.sleep_func != self.retry.sleep_func:
-                raise ConfigurationError(
-                    "Command retry handler and event handler "
-                    "must use the same sleep func"
-                )
-
-        if self.retry is None or self._conn_retry is None:
-            # Note: because of the hacks at line 280, mypy thinks this is
-            # unreachable
-            old_retry_keys = dict(  # type: ignore[unreachable]
-                _RETRY_COMPAT_DEFAULTS
-            )
-            for key in old_retry_keys:
-                try:
-                    old_retry_keys[key] = kwargs.pop(key)
-                    warnings.warn(
-                        "Passing retry configuration param %s to the "
-                        "client directly is deprecated, please pass a "
-                        "configured retry object (using param %s)"
-                        % (key, _RETRY_COMPAT_MAPPING[key]),
-                        DeprecationWarning,
-                        stacklevel=2,
-                    )
-                except KeyError:
-                    pass
-
-            retry_keys = {}
-            for oldname, value in old_retry_keys.items():
-                retry_keys[_RETRY_COMPAT_MAPPING[oldname]] = value
-
-            if self._conn_retry is None:
-                self._conn_retry = KazooRetry(
-                    sleep_func=self.handler.sleep_func,
-                    **retry_keys,
-                )
-            if self.retry is None:
-                self.retry = KazooRetry(
-                    sleep_func=self.handler.sleep_func,
-                    **retry_keys,
-                )
+        extra_kwargs: dict[str, Any] = dict(kwargs)
+        self._conn_retry, self._retry = self._build_retry_policies(
+            connection_retry, command_retry, extra_kwargs
+        )
 
         # Managing legacy SASL options
         for scheme, auth in self.auth_data:
@@ -533,26 +470,6 @@ class KazooClient:
             sasl_options=sasl_options,
         )
 
-        # Every retry call should have its own copy of the retry helper
-        # to avoid shared retry counts
-        self._retry = self.retry
-
-        def _retry(
-            func: Callable[GenericArgs, KazooRetry.RETRY_RETURN],
-            *args: GenericArgs.args,
-            **kwargs: GenericArgs.kwargs,
-        ) -> KazooRetry.RETRY_RETURN:
-            return self._retry.copy()(func, *args, **kwargs)
-
-        # FIXME
-        # (expression has type "Callable[[VarArg(Any), KwArg(Any)], Any]",
-        # variable has type "KazooRetry") so basically self.retry needs to be
-        # set to that and then the type checker will understand that
-        # self.retry.copy() is a valid call. This is just a mess and needs the
-        # code rearranging to be more mypy friendly but this is the least
-        # invasive way to do it for now
-        self.retry = _retry  # type: ignore[assignment]
-
         self.Barrier = partial(Barrier, self)
         self.Counter = partial(Counter, self)
         self.DoubleBarrier = partial(DoubleBarrier, self)
@@ -573,11 +490,114 @@ class KazooClient:
         self.ShallowParty = partial(ShallowParty, self)
 
         # If we got any unhandled keywords, complain like Python would
-        if kwargs:
+        if extra_kwargs:
             raise TypeError(
                 "__init__() got unexpected keyword arguments: %s"
-                % (kwargs.keys(),)
+                % (extra_kwargs.keys(),)
             )
+
+    def _build_retry_policies(
+        self,
+        connection_retry: object,
+        command_retry: object,
+        kwargs: dict[str, Any],
+    ) -> tuple[KazooRetry, KazooRetry]:
+        def _resolve(
+            value: object, param_name: str, mismatch_message: str
+        ) -> KazooRetry | None:
+            if value is None:
+                return None
+            if isinstance(value, Mapping):
+                retry_kwargs: dict[str, Any] = dict(value)
+                retry_kwargs.setdefault("sleep_func", self.handler.sleep_func)
+                retry_obj = KazooRetry(**retry_kwargs)
+            elif isinstance(value, KazooRetry):
+                retry_obj = value
+            else:
+                raise ConfigurationError(
+                    "%s must be a KazooRetry instance, mapping, or None, "
+                    "got %s" % (param_name, type(value).__name__)
+                )
+            if self.handler.sleep_func != retry_obj.sleep_func:
+                raise ConfigurationError(mismatch_message)
+            return retry_obj
+
+        conn_retry = _resolve(
+            connection_retry,
+            "connection_retry",
+            "Retry handler and event handler must use the same sleep func",
+        )
+        cmd_retry = _resolve(
+            command_retry,
+            "command_retry",
+            "Command retry handler and event handler "
+            "must use the same sleep func",
+        )
+
+        legacy_provided = [
+            key for key in _RETRY_COMPAT_DEFAULTS if key in kwargs
+        ]
+        if (
+            legacy_provided
+            and conn_retry is not None
+            and cmd_retry is not None
+        ):
+            raise ConfigurationError(
+                "Cannot specify legacy retry parameters (%s) when both "
+                "connection_retry and command_retry are provided"
+                % ", ".join(legacy_provided)
+            )
+
+        if conn_retry is None or cmd_retry is None:
+            old_retry_keys: dict[str, Any] = dict(_RETRY_COMPAT_DEFAULTS)
+            for key in old_retry_keys:
+                if key in kwargs:
+                    old_retry_keys[key] = kwargs.pop(key)
+                    warnings.warn(
+                        "Passing retry configuration param %s to the "
+                        "client directly is deprecated, please pass a "
+                        "configured retry object (using param %s)"
+                        % (key, _RETRY_COMPAT_MAPPING[key]),
+                        DeprecationWarning,
+                        stacklevel=3,
+                    )
+
+            retry_keys = {
+                _RETRY_COMPAT_MAPPING[oldname]: value
+                for oldname, value in old_retry_keys.items()
+            }
+
+            if conn_retry is None:
+                conn_retry = KazooRetry(
+                    sleep_func=self.handler.sleep_func,
+                    **retry_keys,
+                )
+            if cmd_retry is None:
+                cmd_retry = KazooRetry(
+                    sleep_func=self.handler.sleep_func,
+                    **retry_keys,
+                )
+
+        return conn_retry, cmd_retry
+
+    def retry(
+        self,
+        func: Callable[GenericArgs, KazooRetry.RETRY_RETURN],
+        *args: GenericArgs.args,
+        **kwargs: GenericArgs.kwargs,
+    ) -> KazooRetry.RETRY_RETURN:
+        """Runs the given function with the provided arguments, retrying
+        if it fails because the ZooKeeper connection is lost.
+
+        Every retry call uses its own copy of the retry helper to avoid
+        shared retry counts.
+
+        :param func: Function to call.
+        :param args: Positional arguments to call the function with.
+        :param kwargs: Keyword arguments to call the function with.
+
+        """
+        return self._retry.copy()(func, *args, **kwargs)
 
     def _reset(self) -> None:
         """Resets a variety of client states for a new connection."""
