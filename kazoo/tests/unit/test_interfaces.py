@@ -113,7 +113,7 @@ def test_eventlet_selector_supports_register_select_modify() -> None:
         s_b.close()
 
 
-def test_handlers_expose_create_selector() -> None:
+def test_handlers_expose_create_selector_and_no_legacy_select() -> None:
     from kazoo.handlers.threading import SequentialThreadingHandler
 
     handlers = [SequentialThreadingHandler()]
@@ -131,8 +131,11 @@ def test_handlers_expose_create_selector() -> None:
         pass
 
     for handler in handlers:
+        assert not hasattr(handler, "select")
         s_a, s_b = handler.create_socket_pair()
         try:
+            assert s_a.get_inheritable() is False
+            assert s_b.get_inheritable() is False
             s_a.setblocking(False)
             s_b.setblocking(False)
             with handler.create_selector() as sel:

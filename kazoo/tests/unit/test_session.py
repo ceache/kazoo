@@ -45,6 +45,7 @@ from kazoo.protocol.statemachine import (
     AuthStage,
     ClientEvent,
     ClientState,
+    Closing,
     Connected,
     ConnectionLostEvent,
     Handshaking,
@@ -57,6 +58,7 @@ from kazoo.protocol.states import (
     Callback,
     EventType,
     KeeperState,
+    WatchedEvent,
 )
 
 
@@ -297,6 +299,38 @@ class TestPacketRouter:
             )
             expected_path = req.path[len("/app") :]
             assert comp.value == (expected_path, stat)
+
+    def test_watch_during_closing_preserves_one_shot_watchers_for_closed(
+        self,
+    ) -> None:
+        from kazoo.client import KazooClient
+
+        client = KazooClient(hosts="127.0.0.1:2181")
+        received: list[WatchedEvent] = []
+        client._watcher_manager.data_watchers["/node"].add(received.append)
+        client._state_machine.state = Closing(
+            host="127.0.0.1", port=2181, session_id=1
+        )
+
+        # A watch arriving while Closing must not pop or fire the one-shot
+        # watcher; it stays registered so session close delivers CLOSED.
+        client._connection._packet_router.process_packet(
+            WatchPacket(zxid=10, type=3, state=3, path="/node")
+        )
+        assert received == []
+        assert (
+            received.append in client._watcher_manager.data_watchers["/node"]
+        )
+
+        # Closing completes -> _reset_watchers dispatches CLOSED to watcher.
+        dispatched: list[Callback] = []
+        client.handler.dispatch_callback = dispatched.append  # type: ignore[method-assign]
+        client.send_event(SessionClosedEvent())
+        for cb in dispatched:
+            cb.func(*cb.args)
+        assert received == [
+            WatchedEvent(EventType.NONE, KeeperState.CLOSED, None)
+        ]
 
 
 class TestExceptionToEvent:
@@ -610,7 +644,10 @@ class TestRequestAndWatcherManagers:
 
 
 class TestRequestManagerThreadSafety:
-    def test_uses_injected_lock(self) -> None:
+    def test_uses_injected_lock_and_client_passes_handler_lock(self) -> None:
+        from kazoo.client import KazooClient
+        from kazoo.handlers.threading import SequentialThreadingHandler
+
         acquired = 0
 
         class _CountingLock:
@@ -636,6 +673,19 @@ class TestRequestManagerThreadSafety:
         assert rm.pop_pending()[2] == 1
         assert rm.pop_auth_pending() is None
         assert acquired >= 5
+
+        handler = SequentialThreadingHandler()
+        orig_lock_object = handler.lock_object
+        created: list[object] = []
+
+        def tracked_lock() -> Any:
+            lock = orig_lock_object()
+            created.append(lock)
+            return lock
+
+        handler.lock_object = tracked_lock  # type: ignore[method-assign]
+        client = KazooClient(hosts="127.0.0.1:2181", handler=handler)
+        assert client._request_manager._queue_lock in created
 
     def test_pop_auth_pending_concurrent_with_fail_in_flight(self) -> None:
         import threading
