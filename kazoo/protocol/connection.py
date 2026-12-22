@@ -19,6 +19,7 @@ from kazoo.exceptions import (
     EXCEPTIONS,
     AuthFailedError,
     ConnectionDropped,
+    KazooTimeoutError,
     NoNodeError,
     SASLException,
     SessionClosedRequireSaslError,
@@ -271,17 +272,12 @@ class ConnectionHandler:
         timeout: float | None,
     ) -> Socket:
         client = self.client
+        ssl_context = client._get_ssl_context() if client.use_ssl else None
         return self.handler.create_connection(
             address=(hostip, port),
-            hostname=host,
             timeout=timeout,
-            use_ssl=client.use_ssl,
-            keyfile=client.keyfile,
-            certfile=client.certfile,
-            ca=client.ca,
-            keyfile_password=client.keyfile_password,
-            verify_certs=client.verify_certs,
-            check_hostname=client.check_hostname,
+            ssl_context=ssl_context,
+            server_hostname=host,
         )
 
     def _server_pinger(self) -> RWPinger:
@@ -329,9 +325,7 @@ class ConnectionHandler:
                     if not s:  # pragma: nocover
                         # If the read list is empty, we got a timeout. We don't
                         # have to check wlist and xlist as we don't set any
-                        raise self.handler.timeout_exception(
-                            "socket time-out during read"
-                        )
+                        raise KazooTimeoutError("socket time-out during read")
                 try:
                     chunk = self._socket.recv(  # type: ignore[union-attr]
                         remaining
@@ -448,9 +442,7 @@ class ConnectionHandler:
                 if not s:  # pragma: nocover
                     # If the write list is empty, we got a timeout. We don't
                     # have to check rlist and xlist as we don't set any
-                    raise self.handler.timeout_exception(
-                        "socket time-out during write"
-                    )
+                    raise KazooTimeoutError("socket time-out during write")
                 msg_slice = buffer(msg, sent)
                 try:
                     bytes_sent = self._socket.send(  # type: ignore[union-attr]
@@ -743,7 +735,7 @@ class ConnectionHandler:
         for host, port in self.client.hosts:
             try:
                 host = host.strip()
-                for rhost in socket.getaddrinfo(
+                for rhost in self.handler.getaddrinfo(
                     host, port, 0, 0, socket.IPPROTO_TCP
                 ):
                     host_ports.append(
@@ -791,7 +783,6 @@ class ConnectionHandler:
         retry: KazooRetry,
     ) -> object:
         client = self.client
-        KazooTimeoutError = self.handler.timeout_exception
 
         self._socket = None
 

@@ -12,6 +12,10 @@ class KazooException(Exception):
     inherit from"""
 
 
+class KazooTimeoutError(KazooException, TimeoutError):
+    """Raised when a Kazoo operation or connection times out."""
+
+
 class ZookeeperError(KazooException):
     """Base Zookeeper exception for errors originating from the
     Zookeeper server"""

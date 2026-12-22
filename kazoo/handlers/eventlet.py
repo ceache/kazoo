@@ -4,23 +4,26 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable, Generator
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import eventlet
 from eventlet import queue as green_queue
 from eventlet.green import selectors as green_selectors
 from eventlet.green import socket as green_socket
+from eventlet.green import ssl as green_ssl
 from eventlet.green import threading as green_threading
 
 from kazoo.handlers import utils
 from kazoo.handlers._base import _SequentialHandlerBase
 from kazoo.handlers.utils import selector_select
+from kazoo.interfaces import IHandler
 
 if TYPE_CHECKING:
+    import selectors
+
     from kazoo.interfaces import (
         Event,
         FdLike,
-        IHandler,
         Lockable,
         ReentrantLock,
         Socket,
@@ -42,10 +45,6 @@ def _yield_before_after() -> Generator[None, None, None]:
         eventlet.sleep(0)  # type: ignore[no-untyped-call]
 
 
-class TimeoutError(Exception):
-    pass
-
-
 def _create_condition() -> Any:
     return green_threading.Condition(  # type: ignore[attr-defined]
         green_threading.Lock()  # type: ignore[attr-defined]
@@ -58,15 +57,10 @@ class AsyncResult(utils.AsyncResult):
     __slots__ = ()
 
     def __init__(self, handler: IHandler) -> None:
-        super().__init__(
-            handler,
-            _create_condition,
-            TimeoutError,
-        )
+        super().__init__(handler, _create_condition)
 
 
-# FIXME This should inherit from IHandler
-class SequentialEventletHandler(_SequentialHandlerBase):
+class SequentialEventletHandler(_SequentialHandlerBase, IHandler):
     """Eventlet handler for sequentially executing callbacks.
 
     This handler executes callbacks in a sequential manner. A queue is
@@ -96,10 +90,11 @@ class SequentialEventletHandler(_SequentialHandlerBase):
     """
 
     name = "sequential_eventlet_handler"
+    _socket_module: ClassVar[Any] = green_socket
     queue_impl = green_queue.LightQueue
     queue_empty = green_queue.Empty
     sleep_func = staticmethod(eventlet.sleep)
-    timeout_exception = TimeoutError
+    ssl_context_cls = green_ssl.GreenSSLContext
 
     def __init__(self) -> None:
         """Create a :class:`SequentialEventletHandler` instance"""
@@ -123,15 +118,17 @@ class SequentialEventletHandler(_SequentialHandlerBase):
     def _current_worker(self) -> Any:
         return eventlet.getcurrent()
 
+    def create_selector(self) -> selectors.BaseSelector:
+        return cast(
+            "selectors.BaseSelector", green_selectors.DefaultSelector()
+        )
+
     def yield_control(self) -> None:
         """Yield to the eventlet hub so sibling greenlets can make progress."""
         eventlet.sleep(0)  # type: ignore[no-untyped-call]
 
     def socket(self) -> Socket:
         return utils.create_tcp_socket(green_socket)
-
-    def create_socket_pair(self) -> tuple[Socket, Socket]:
-        return utils.create_socket_pair(green_socket)
 
     def event_object(self) -> Event:
         return cast(
@@ -150,10 +147,6 @@ class SequentialEventletHandler(_SequentialHandlerBase):
             "ReentrantLock",
             green_threading.RLock(),  # type: ignore[attr-defined]
         )
-
-    # FIXME fix parameters
-    def create_connection(self, *args: Any, **kwargs: Any) -> Socket:
-        return utils.create_tcp_connection(green_socket, *args, **kwargs)
 
     # FIXME fix parameters
     def select(
