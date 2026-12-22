@@ -7,12 +7,11 @@ import functools
 import logging
 import select
 import selectors
-import socket
 import ssl
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from typing_extensions import ParamSpec
 
@@ -207,11 +206,10 @@ def _set_fd_cloexec(fd: Socket) -> None:
     fcntl.fcntl(fd, fcntl.F_SETFD, flags | fcntl.FD_CLOEXEC)
 
 
-def _set_default_tcpsock_options(module: ModuleType, sock: Socket) -> Socket:
+def _set_default_tcpsock_options(module: ModuleType, sock: Socket) -> None:
     sock.setsockopt(module.IPPROTO_TCP, module.TCP_NODELAY, 1)
     if HAS_FNCTL:
         _set_fd_cloexec(sock)
-    return sock
 
 
 def create_socket_pair(
@@ -281,86 +279,84 @@ def create_tcp_connection(
     options: ssl.Options | None = None,
     ciphers: str | None = None,
 ) -> Socket:
+    ssl_context: ssl.SSLContext | None = None
+    if use_ssl:
+        if check_hostname and not verify_certs:
+            raise ValueError(
+                "verify_certs must be True when check_hostname is True"
+            )
+        if keyfile and not certfile:
+            raise ValueError("certfile must be provided when keyfile is set")
+
+        # Disallow SSLv2 and SSLv3 (requiring TLSv1.0+) and OR in custom
+        # options without clobbering stdlib defaults.
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ssl_context.options |= ssl.OP_NO_SSLv2
+        ssl_context.options |= ssl.OP_NO_SSLv3
+        if options is not None:
+            ssl_context.options |= options
+
+        if ciphers:
+            ssl_context.set_ciphers(ciphers)
+
+        # We must set check_hostname to False prior to setting
+        # verify_mode to CERT_NONE.
+        ssl_context.check_hostname = check_hostname
+        ssl_context.verify_mode = (
+            ssl.CERT_REQUIRED if verify_certs else ssl.CERT_NONE
+        )
+        if verify_certs and not ca:
+            # Load default OS CA certs only when verifying without a
+            # private CA.
+            ssl_context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+        if ca:
+            ssl_context.load_verify_locations(ca)
+        if certfile:
+            ssl_context.load_cert_chain(
+                certfile=certfile,
+                keyfile=keyfile,
+                password=keyfile_password,
+            )
+
     end = None
     if timeout is None:
         # thanks to create_connection() developers for
         # this ugliness...
         timeout = module.getdefaulttimeout()
     if timeout is not None:
+        # Reject <= 0 and NaN because socket.settimeout(0) enables non-blocking
+        # mode and NaN bypasses numeric comparisons.
+        if not (timeout > 0):
+            raise module.timeout("timed out")
         end = time.monotonic() + timeout
-    sock: Socket | None = None
 
-    while True:
-        timeout_at = end if end is None else end - time.monotonic()
-        # The condition is not '< 0' here because socket.settimeout treats 0 as
-        # a special case to put the socket in non-blocking mode.
-        if timeout_at is not None and timeout_at <= 0:
-            break
-
-        if use_ssl:
-            # Disallow use of SSLv2 and V3 (meaning we require TLSv1.0+)
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-
-            if options is not None:
-                context.options = options
-            else:
-                context.options |= ssl.OP_NO_SSLv2
-                context.options |= ssl.OP_NO_SSLv3
-
-            if ciphers:
-                context.set_ciphers(ciphers)
-
-            # Load default CA certs
-            context.load_default_certs(ssl.Purpose.SERVER_AUTH)
-            if check_hostname and not verify_certs:
-                raise ValueError(
-                    "verify_certs must be True when"
-                    + " check_hostname is True"
-                )
-            # We must set check_hostname to False prior to setting
-            # verify_mode to CERT_NONE.
-            context.check_hostname = check_hostname
-            context.verify_mode = (
-                ssl.CERT_REQUIRED if verify_certs else ssl.CERT_NONE
+    raw_sock: Any = module.create_connection(address, timeout)
+    sock: Socket = raw_sock
+    try:
+        if ssl_context is not None:
+            handshake_timeout: float | None = None
+            if end is not None:
+                handshake_timeout = end - time.monotonic()
+                if not (handshake_timeout > 0):
+                    raise module.timeout("timed out")
+            sock = cast(
+                "Socket",
+                ssl_context.wrap_socket(
+                    raw_sock,
+                    server_hostname=hostname,
+                    do_handshake_on_connect=False,
+                ),
             )
-            if ca:
-                context.load_verify_locations(ca)
-            if certfile and keyfile:
-                context.load_cert_chain(
-                    certfile=certfile,
-                    keyfile=keyfile,
-                    password=keyfile_password,
-                )
-            try:
-                # Query the address to get back it's address family
-                addrs = socket.getaddrinfo(
-                    address[0], address[1], 0, socket.SOCK_STREAM
-                )
-                conn = context.wrap_socket(
-                    module.socket(addrs[0][0]), server_hostname=hostname
-                )
-                conn.settimeout(timeout_at)
-                conn.connect(address)
-                sock = conn
-                break
-            except ssl.SSLError:
-                raise
+            _set_default_tcpsock_options(module, sock)
+            sock.settimeout(handshake_timeout)
+            sock.do_handshake()  # type: ignore[attr-defined]
+            if end is not None:
+                sock.settimeout(timeout)
         else:
-            try:
-                # if we got a timeout, lets ensure that we decrement the time
-                # otherwise there is no timeout set and we'll call it as such
-                sock = module.create_connection(address, timeout_at)
-                break
-            except InterruptedError:
-                # Retry on an interrupted connect attempt. This is a
-                # standard Python 3 socket behavior and is enough for the
-                # supported Python versions in this project.
-                continue
-
-    if sock is None:
-        raise module.error
-
-    _set_default_tcpsock_options(module, sock)
+            _set_default_tcpsock_options(module, sock)
+    except BaseException:
+        sock.close()
+        raise
     return sock
 
 
