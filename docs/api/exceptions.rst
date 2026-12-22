@@ -49,23 +49,41 @@ Private API
 
 .. autoexception:: DataInconsistency
 
+.. autoexception:: EphemeralOnLocalSessionError
+
 .. autoexception:: InvalidStateTransitionError
 
 .. autoexception:: MarshallingError
+
+.. autoexception:: NewConfigNoQuorumError
 
 .. autoexception:: NoAuthError
 
 .. autoexception:: NotReadOnlyCallError
 
+.. autoexception:: NoWatcherError
+
 .. autoexception:: InvalidCallbackError
 
 .. autoexception:: OperationTimeoutError
 
+.. autoexception:: QuotaExceededError
+
+.. autoexception:: ReconfigDisabledError
+
+.. autoexception:: ReconfigInProcessError
+
 .. autoexception:: ReplyTooLargeError
+
+.. autoexception:: RequestTimeoutError
 
 .. autoexception:: RolledBackError
 
 .. autoexception:: RuntimeInconsistency
+
+.. autoexception:: SASLException
+
+.. autoexception:: SessionClosedRequireSaslError
 
 .. autoexception:: SessionExpiredError
 
@@ -73,7 +91,11 @@ Private API
 
 .. autoexception:: SystemZookeeperError
 
+.. autoexception:: ThrottledOpError
+
 .. autoexception:: UnimplementedError
+
+.. autoexception:: UnknownSessionError
 
 .. autoexception:: WriterNotClosedException
 
