@@ -3,41 +3,54 @@ name: Kazoo Awesome Release
 on:
   push:
     tags:
-      - '*'
+      - "*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build-and-release:
-    name: Build and release Kazoo to Pypi
+  build:
+    name: Build sdist and wheel
     runs-on: ubuntu-latest
     steps:
-    - name: Handle the code
-      uses: actions/checkout@v7
+      - name: Check out code
+        uses: actions/checkout@v7
 
-    - name: Set up Python 3.12
-      uses: actions/setup-python@v7
-      with:
-        python-version: "3.12"
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
 
-    - name: Install pypa/build
-      run: >-
-        python -m
-        pip install
-        build
-        --user
+      - name: Install build and twine
+        run: python -m pip install --upgrade build twine
 
-    - name: Build a binary wheel and a source tarball
-      run: >-
-        python -m
-        build
-        -C--global-option=egg_info
-        -C--global-option=--tag-build=""
-        --sdist
-        --wheel
-        --outdir dist/
-        .
+      - name: Build source distribution and wheel
+        run: python -m build --sdist --wheel --outdir dist/ .
 
-    - name: Publish Kazoo to PyPI
-      if: startsWith(github.ref, 'refs/tags')
-      uses: pypa/gh-action-pypi-publish@master
-      with:
-        password: ${{ secrets.PYPI_API_TOKEN }}
+      - name: Validate distributions
+        run: python -m twine check --strict dist/*
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    name: Publish to PyPI
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
