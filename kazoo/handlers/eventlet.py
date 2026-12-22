@@ -2,71 +2,47 @@
 
 from __future__ import annotations
 
-import atexit
-import contextlib
-import logging
-from collections.abc import Generator
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import eventlet
 from eventlet import queue as green_queue
 from eventlet.green import selectors as green_selectors
 from eventlet.green import socket as green_socket
+from eventlet.green import ssl as green_ssl
 from eventlet.green import threading as green_threading
-from eventlet.green import time as green_time
 
 from kazoo.handlers import utils
-from kazoo.handlers.utils import selector_select
+from kazoo.handlers._base import _SequentialHandlerBase
+from kazoo.interfaces import IHandler
 
 if TYPE_CHECKING:
+    import selectors
+
     from kazoo.interfaces import (
         Event,
-        FdLike,
-        IHandler,
         Lockable,
         ReentrantLock,
-        Socket,
+        SpawnedFunc,
     )
-    from kazoo.protocol.states import Callback
 
 
-LOG = logging.getLogger(__name__)
-
-# sentinel objects
-_STOP = object()
-
-
-@contextlib.contextmanager
-def _yield_before_after() -> Generator[None, None, None]:
-    # Yield to any other co-routines...
-    #
-    # See: http://eventlet.net/doc/modules/greenthread.html
-    # for how this zero sleep is really a cooperative yield to other potential
-    # co-routines...
-    eventlet.sleep(0)  # type: ignore[no-untyped-call]
-    try:
-        yield
-    finally:
-        eventlet.sleep(0)  # type: ignore[no-untyped-call]
-
-
-class TimeoutError(Exception):
-    pass
+def _create_condition() -> Any:
+    return green_threading.Condition(  # type: ignore[attr-defined]
+        green_threading.Lock()  # type: ignore[attr-defined]
+    )
 
 
 class AsyncResult(utils.AsyncResult):
     """A one-time event that stores a value or an exception"""
 
-    def __init__(self, handler: IHandler):
-        super().__init__(
-            handler,
-            green_threading.Condition,  # type: ignore[attr-defined]
-            TimeoutError,
-        )
+    __slots__ = ()
+
+    def __init__(self, handler: IHandler) -> None:
+        super().__init__(handler, _create_condition)
 
 
-# FIXME This should inherit from IHandler
-class SequentialEventletHandler:
+class SequentialEventletHandler(_SequentialHandlerBase, IHandler):
     """Eventlet handler for sequentially executing callbacks.
 
     This handler executes callbacks in a sequential manner. A queue is
@@ -96,93 +72,32 @@ class SequentialEventletHandler:
     """
 
     name = "sequential_eventlet_handler"
+    _socket_module: ClassVar[Any] = green_socket
     queue_impl = green_queue.LightQueue
-    queue_empty = green_queue.Empty
+    sleep_func = staticmethod(eventlet.sleep)
+    ssl_context_cls = green_ssl.GreenSSLContext
 
     def __init__(self) -> None:
         """Create a :class:`SequentialEventletHandler` instance"""
-        self.callback_queue = (
-            self.queue_impl()  # type: ignore[no-untyped-call]
+        super().__init__()
+
+    def _spawn_worker(
+        self, target: Callable[[], None]
+    ) -> eventlet.greenthread.GreenThread:
+        return cast(
+            "eventlet.greenthread.GreenThread",
+            eventlet.spawn(target),  # type: ignore[no-untyped-call]
         )
-        self.completion_queue = (
-            self.queue_impl()  # type: ignore[no-untyped-call]
-        )
-        self._workers: list[
-            tuple[eventlet.greenthread.GreenThread, green_queue.LightQueue]
-        ] = []
-        self._started = False
 
-    @staticmethod
-    def sleep_func(wait: float) -> None:
-        green_time.sleep(wait)  # type: ignore[attr-defined, no-untyped-call]
+    def _join_worker(self, worker: eventlet.greenthread.GreenThread) -> None:
+        try:
+            worker.wait()  # type: ignore[no-untyped-call]
+        except BaseException:
+            if not worker.dead:
+                raise
 
-    @property
-    def running(self) -> bool:
-        return self._started
-
-    timeout_exception = TimeoutError
-
-    def _process_completion_queue(self) -> None:
-        while True:
-            cb = self.completion_queue.get()  # type: ignore[no-untyped-call]
-            if cb is _STOP:
-                break
-            try:
-                with _yield_before_after():
-                    cb()
-            except Exception:
-                LOG.warning(
-                    "Exception in worker completion queue greenlet",
-                    exc_info=True,
-                )
-            finally:
-                del cb  # release before possible idle
-
-    def _process_callback_queue(self) -> None:
-        while True:
-            cb = self.callback_queue.get()  # type: ignore[no-untyped-call]
-            if cb is _STOP:
-                break
-            try:
-                with _yield_before_after():
-                    cb()
-            except Exception:
-                LOG.warning(
-                    "Exception in worker callback queue greenlet",
-                    exc_info=True,
-                )
-            finally:
-                del cb  # release before possible idle
-
-    def start(self) -> None:
-        if not self._started:
-            # Spawn our worker threads, we have
-            # - A callback worker for watch events to be called
-            # - A completion worker for completion events to be called
-            w = eventlet.spawn(
-                self._process_completion_queue  # type: ignore[no-untyped-call]
-            )
-            self._workers.append((w, self.completion_queue))
-            w = eventlet.spawn(
-                self._process_callback_queue  # type: ignore[no-untyped-call]
-            )
-            self._workers.append((w, self.callback_queue))
-            self._started = True
-            atexit.register(self.stop)
-
-    def stop(self) -> None:
-        while self._workers:
-            w, q = self._workers.pop()
-            q.put(_STOP)  # type: ignore[no-untyped-call]
-            w.wait()  # type: ignore[no-untyped-call]
-        self._started = False
-        atexit.unregister(self.stop)
-
-    def socket(self) -> Socket:
-        return utils.create_tcp_socket(green_socket)
-
-    def create_socket_pair(self) -> tuple[Socket, Socket]:
-        return utils.create_socket_pair(green_socket)
+    def _current_worker(self) -> Any:
+        return eventlet.getcurrent()
 
     def event_object(self) -> Event:
         return cast(
@@ -202,28 +117,20 @@ class SequentialEventletHandler:
             green_threading.RLock(),  # type: ignore[attr-defined]
         )
 
-    # FIXME fix parameters
-    def create_connection(self, *args: Any, **kwargs: Any) -> Socket:
-        return utils.create_tcp_connection(green_socket, *args, **kwargs)
+    def create_selector(self) -> selectors.BaseSelector:
+        return cast(
+            "selectors.BaseSelector", green_selectors.DefaultSelector()
+        )
 
-    # FIXME fix parameters
-    def select(
-        self, *args: Any, **kwargs: Any
-    ) -> tuple[list[FdLike], list[FdLike], list[FdLike]]:
-        with _yield_before_after():
-            # Following appears to be a bug in mypy (see
-            # https://github.com/python/mypy/issues/6799)
-            return selector_select(
-                *args,
-                selectors_module=green_selectors,  # type: ignore[misc]
-                **kwargs,
-            )
+    def yield_control(self) -> None:
+        """Yield to the eventlet hub so sibling greenlets can make progress."""
+        eventlet.sleep(0)  # type: ignore[no-untyped-call]
 
     def async_result(self) -> AsyncResult:
-        return AsyncResult(self)  # type: ignore[arg-type]
+        return AsyncResult(self)
 
     def spawn(
-        self, func: Any, *args: Any, **kwargs: Any
+        self, func: SpawnedFunc, *args: Any, **kwargs: Any
     ) -> green_threading.Thread:  # type: ignore[name-defined]
         t = green_threading.Thread(  # type: ignore[attr-defined]
             target=func, args=args, kwargs=kwargs
@@ -231,8 +138,3 @@ class SequentialEventletHandler:
         t.daemon = True
         t.start()
         return t
-
-    def dispatch_callback(self, callback: Callback) -> None:
-        self.callback_queue.put(  # type: ignore[no-untyped-call]
-            lambda: callback.func(*callback.args)
-        )

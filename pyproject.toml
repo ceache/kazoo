@@ -1,22 +1,22 @@
 [build-system]
-build-backend = 'setuptools.build_meta'
-requires = [
-    'setuptools >= 61.0.0',
-]
+requires = ["hatchling>=1.30.1"]
+build-backend = "hatchling.build"
 
 [project]
 name = "kazoo"
-dynamic = ["version", "readme"]
+dynamic = ["version"]
 description = "Higher Level Zookeeper Client"
+readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "Apache 2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+import-names = ["kazoo"]
 authors = [
     {name = "Kazoo team", email = "python-zk@googlegroups.com"},
 ]
 keywords = ["zookeeper", "lock", "leader", "configuration"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
-    "License :: OSI Approved :: Apache Software License",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python",
@@ -51,10 +51,10 @@ ruff = [
     "ruff==0.16.7",
 ]
 test-extras = [
-    "cryptography==50.0.1",
+    "backports.strenum>=1.3.1,<2; python_version < '3.11'",
     "objgraph==3.7.0",
-    "pyjks==20.0.0",
-    "unittest-parametrize==1.9.0",
+    "packaging",
+    "testcontainers>=4,<5",
 ]
 pytest = [
     "pytest==9.2.0",
@@ -69,9 +69,7 @@ test = [
 typing = [
     "mypy==2.4.1",
     "types-gevent==26.9.0.20261006",
-    "types-mock==5.2.0.20260518",
     "types-objgraph==3.7.0.20261018",
-    "types-pyjks==20.0.0.20260724",
 ]
 mypy = [
     {include-group = "typing"},
@@ -79,18 +77,27 @@ mypy = [
     {include-group = "pytest"},
 ]
 
-[tool.setuptools]
-zip-safe = false
-include-package-data = true
-packages = {find = {}}
-license-files = ["LICENSE"]
+[tool.hatch.version]
+path = "kazoo/version.py"
 
-[tool.setuptools.package-data]
-kazoo = ["py.typed"]
+[tool.hatch.build.targets.wheel]
+packages = ["kazoo"]
+exclude = [
+    "kazoo/tests",
+]
 
-[tool.setuptools.dynamic]
-version = {attr = "kazoo.version.__version__"}
-readme = {file = ["README.md", "CHANGES.md", "CONTRIBUTING.md"], content-type = "text/markdown"}
+[tool.hatch.build.targets.sdist]
+include = [
+    "/kazoo",
+    "/docs",
+    "/.coveragerc",
+    "/CHANGES.md",
+    "/CONTRIBUTING.md",
+    "/LICENSE",
+    "/README.md",
+    "/pyproject.toml",
+    "/tox.ini",
+]
 
 [tool.ruff]
 line-length = 79
@@ -112,7 +119,7 @@ select = [
     "E",  # Python codestyle errors
     "F",  # pyflake errors
     "I",  # import-related errors
-    "T",  # flake8-tidy-imports errors
+    "T",  # flake8-debugger (T10) and flake8-print (T20) errors
     "W",  # Python codestyle warnings
     "U"   # upgrade errors
 ]
@@ -215,3 +222,16 @@ verbosity = 0
 [[tool.mypy.overrides]]
     module = ["puresasl.*"]
     follow_untyped_imports = true
+
+[[tool.mypy.overrides]]
+    module = ["testcontainers.*", "backports.*"]
+    ignore_missing_imports = true
+    follow_untyped_imports = true
+
+[[tool.mypy.overrides]]
+    module = ["kazoo.testing.*"]
+    disallow_any_unimported = false
+
+[[tool.mypy.overrides]]
+    module = ["kazoo.tests.*"]
+    ignore_errors = true

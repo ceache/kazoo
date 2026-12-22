@@ -13,67 +13,41 @@ environments that use threads.
 
 from __future__ import annotations
 
-import atexit
-import logging
 import queue
+import selectors
 import socket
+import ssl
 import threading
 import time
-from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from kazoo.handlers import utils
-from kazoo.handlers.utils import selector_select
+from kazoo.handlers._base import _SequentialHandlerBase
 from kazoo.interfaces import IHandler
 
 if TYPE_CHECKING:
     from kazoo.interfaces import (
         Event,
-        FdLike,
         Lockable,
         ReentrantLock,
-        Socket,
         SpawnedFunc,
     )
-    from kazoo.protocol.states import Callback
-
-# sentinel objects
-_STOP = object()
-
-log = logging.getLogger(__name__)
 
 
-def _to_fileno(obj: FdLike) -> int:
-    if isinstance(obj, int):
-        fd = int(obj)
-    elif hasattr(obj, "fileno"):
-        fd = obj.fileno()
-        if not isinstance(fd, int):
-            raise TypeError("fileno() returned a non-integer")
-        fd = int(fd)
-    else:
-        raise TypeError("argument must be an int, or have a fileno() method.")
-
-    if fd < 0:
-        raise ValueError(
-            "file descriptor cannot be a negative integer (%d)" % (fd,)
-        )
-
-    return fd
-
-
-class KazooTimeoutError(Exception):
-    pass
+def _create_condition() -> threading.Condition:
+    return threading.Condition(threading.Lock())
 
 
 class AsyncResult(utils.AsyncResult):
     """A one-time event that stores a value or an exception"""
 
+    __slots__ = ()
+
     def __init__(self, handler: Any) -> None:
-        super().__init__(handler, threading.Condition, KazooTimeoutError)
+        super().__init__(handler, _create_condition)
 
 
-class SequentialThreadingHandler(IHandler):
+class SequentialThreadingHandler(_SequentialHandlerBase, IHandler):
     """Threading handler for sequentially executing callbacks.
 
     This handler executes callbacks in a sequential manner. A queue is
@@ -103,98 +77,23 @@ class SequentialThreadingHandler(IHandler):
     """
 
     name = "sequential_threading_handler"
-    timeout_exception = KazooTimeoutError
-    sleep_func = staticmethod(time.sleep)  # type: ignore[assignment]
+    _socket_module: ClassVar[Any] = socket
+    sleep_func = staticmethod(time.sleep)
     queue_impl = queue.Queue
-    queue_empty = queue.Empty
+    ssl_context_cls = ssl.SSLContext
 
     def __init__(self) -> None:
         """Create a :class:`SequentialThreadingHandler` instance"""
-        self.callback_queue: queue.Queue[Callable[..., None]] = (
-            self.queue_impl()
-        )
-        self.completion_queue: queue.Queue[Callable[..., None]] = (
-            self.queue_impl()
-        )
-        self._running = False
-        self._state_change = threading.Lock()
-        self._workers: list[threading.Thread] = []
+        super().__init__()
 
-    @property
-    def running(self) -> bool:
-        return self._running
+    def _make_internal_queue(self) -> queue.SimpleQueue[Any]:
+        return queue.SimpleQueue()
 
-    def _create_thread_worker(
-        self, work_queue: queue.Queue[Callable[..., None]]
-    ) -> threading.Thread:
-        def _thread_worker() -> None:  # pragma: nocover
-            while True:
-                try:
-                    func = work_queue.get()
-                    try:
-                        if func is _STOP:
-                            break
-                        func()
-                    except Exception:
-                        log.exception("Exception in worker queue thread")
-                    finally:
-                        work_queue.task_done()
-                        del func  # release before possible idle
-                except self.queue_empty:
-                    continue
+    def _current_worker(self) -> threading.Thread:
+        return threading.current_thread()
 
-        t = self.spawn(_thread_worker)
-        return t
-
-    def start(self) -> None:
-        """Start the worker threads."""
-        with self._state_change:
-            if self._running:
-                return
-
-            # Spawn our worker threads, we have
-            # - A callback worker for watch events to be called
-            # - A completion worker for completion events to be called
-            for work_queue in (self.completion_queue, self.callback_queue):
-                w = self._create_thread_worker(work_queue)
-                self._workers.append(w)
-            self._running = True
-            atexit.register(self.stop)
-
-    def stop(self) -> None:
-        """Stop the worker threads and empty all queues."""
-        with self._state_change:
-            if not self._running:
-                return
-
-            self._running = False
-
-            for work_queue in (self.completion_queue, self.callback_queue):
-                work_queue.put(cast("Callable[..., None]", _STOP))
-
-            self._workers.reverse()
-            while self._workers:
-                worker = self._workers.pop()
-                worker.join()
-
-            # Clear the queues
-            self.callback_queue = self.queue_impl()
-            self.completion_queue = self.queue_impl()
-            atexit.unregister(self.stop)
-
-    def select(
-        self, *args: Any, **kwargs: Any
-    ) -> tuple[Iterable[FdLike], Iterable[FdLike], Iterable[FdLike]]:
-        return selector_select(*args, **kwargs)
-
-    def socket(self) -> Socket:
-        return utils.create_tcp_socket(socket)
-
-    def create_connection(self, *args: Any, **kwargs: Any) -> Socket:
-        return utils.create_tcp_connection(socket, *args, **kwargs)
-
-    def create_socket_pair(self) -> tuple[Socket, Socket]:
-        return utils.create_socket_pair(socket)
+    def create_selector(self) -> selectors.BaseSelector:
+        return selectors.DefaultSelector()
 
     def event_object(self) -> Event:
         """Create an appropriate Event object"""
@@ -202,9 +101,7 @@ class SequentialThreadingHandler(IHandler):
 
     def lock_object(self) -> Lockable:
         """Create a lock object"""
-        # Note: This is not ideal, but the ContextManager Protocol seems to
-        # think you should return an object of the same type.
-        return cast("Lockable", threading.Lock())
+        return threading.Lock()
 
     def rlock_object(self) -> ReentrantLock:
         """Create an appropriate RLock object"""
@@ -217,16 +114,8 @@ class SequentialThreadingHandler(IHandler):
     def spawn(
         self, func: SpawnedFunc, *args: Any, **kwargs: Any
     ) -> threading.Thread:
-        t = threading.Thread(target=func, args=args, kwargs=kwargs)
-        t.daemon = True
+        t = threading.Thread(
+            target=func, args=args, kwargs=kwargs, daemon=True
+        )
         t.start()
         return t
-
-    def dispatch_callback(self, callback: Callback) -> None:
-        """Dispatch to the callback object
-
-        The callback is put on separate queues to run depending on the
-        type as documented for the :class:`SequentialThreadingHandler`.
-
-        """
-        self.callback_queue.put(lambda: callback.func(*callback.args))

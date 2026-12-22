@@ -112,7 +112,7 @@ class Party(BaseParty):
                 d, _ = self.client.retry(
                     self.client.get, self.path + "/" + child
                 )
-                yield d.decode("utf-8")
+                yield "" if d is None else d.decode("utf-8")
             except NoNodeError:  # pragma: nocover
                 pass
 

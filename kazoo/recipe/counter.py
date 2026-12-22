@@ -117,12 +117,12 @@ class Counter:
         # else:
         #     old = val.decode("ascii")
         # maybe (not sure it does anything for the messy type though)
+        raw, stat = self.client.get(self.path)
         old: bytes | str | Number
-        old, stat = self.client.get(self.path)
         if self.support_curator:
-            old = struct.unpack(">i", old)[0] if old != b"" else self.default
+            old = struct.unpack(">i", raw)[0] if raw else self.default
         else:
-            old = old.decode("ascii") if old != b"" else self.default
+            old = raw.decode("ascii") if raw else self.default
         version = stat.version
         data = self.default_type(old)
         return data, version

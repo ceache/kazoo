@@ -10,11 +10,10 @@ organized alphabetically by module name.
 
    api/client
    api/exceptions
+   api/handlers/eventlet
    api/handlers/gevent
    api/handlers/threading
-   api/handlers/utils
    api/interfaces
-   api/protocol/states
    api/recipe/barrier
    api/recipe/cache
    api/recipe/counter

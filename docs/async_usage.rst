@@ -11,8 +11,9 @@ asynchronous methods. Callbacks can be added with the
 consistent manner whether threads or an asynchronous framework like gevent is
 used.
 
-Kazoo utilizes a pluggable :class:`~kazoo.interfaces.IHandler` interface which
-abstracts the callback system to ensure it works consistently.
+Kazoo runs on one of its bundled handlers (OS threads, gevent, or eventlet),
+which all deliver callbacks the same way. Choose one by passing an instance as
+``handler=`` when creating the client.
 
 Connection Handling
 ===================
@@ -52,8 +53,7 @@ that you pass in the appropriate handler, the default handler is
 Asynchronous Callbacks
 ======================
 
-All kazoo `_async` methods except for
-:meth:`~kazoo.client.KazooClient.start_async` return an
+All kazoo `_async` methods return an
 :class:`~kazoo.interfaces.IAsyncResult` instance. These instances allow
 you to see when a result is ready, or chain one or more callback
 functions to the result that will be called when it's ready.

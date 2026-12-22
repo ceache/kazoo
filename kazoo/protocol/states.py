@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from enum import Enum
+from enum import Enum, IntEnum
 from typing import Any, NamedTuple
 
 
@@ -61,6 +61,10 @@ class KeeperState(str, Enum):
     .. attribute:: CONNECTING
 
         Zookeeper is currently attempting to establish a connection.
+
+    .. attribute:: CLOSED
+
+        The connection has been closed.
 
     .. attribute:: EXPIRED_SESSION
 
@@ -125,7 +129,14 @@ EVENT_TYPE_MAP = {
 }
 
 
-class WatchedEvent(NamedTuple):
+class _WatchedEvent(NamedTuple):
+    type: EventType
+    state: KeeperState
+    path: str | None
+    zxid: int = -1
+
+
+class WatchedEvent(_WatchedEvent):
     """A change on ZooKeeper that a Watcher is able to respond to.
 
     The :class:`WatchedEvent` includes exactly what happened, the
@@ -146,11 +157,22 @@ class WatchedEvent(NamedTuple):
 
         The path of the node for the watch event.
 
+    .. attribute:: zxid
+
+        The zxid of the transaction that triggered this watch if it is
+        of one of the following types:
+
+        * EventType.CREATED
+        * EventType.DELETED
+        * EventType.CHANGED
+        * EventType.CHILD
+
+        Otherwise, returns WatchedEvent.NO_ZXID. Note that NO_ZXID is also
+        returned by old servers that do not support this feature.
+
     """
 
-    type: EventType
-    state: KeeperState
-    path: str | None
+    NO_ZXID: int = -1
 
 
 class Callback(NamedTuple):
@@ -209,6 +231,10 @@ class ZnodeStat(NamedTuple):
 
         The number of changes to the ACL of this znode.
 
+    .. attribute:: children_version (cversion)
+
+        The number of changes to the children of this znode.
+
     .. attribute:: owner_session_id (ephemeralOwner)
 
         The session id of the owner of this znode if the znode is an
@@ -222,6 +248,10 @@ class ZnodeStat(NamedTuple):
     .. attribute:: children_count (numChildren)
 
         The number of children of this znode.
+
+    .. attribute:: pzxid
+
+        The transaction id of the last change to the children of this znode.
 
     """
 
@@ -272,3 +302,44 @@ class ZnodeStat(NamedTuple):
     @property
     def children_count(self) -> int:
         return self.numChildren
+
+
+class AddWatchMode(IntEnum):
+    """Modes for use with :meth:`~kazoo.client.KazooClient.add_watch`
+
+    .. attribute:: PERSISTENT
+
+        The watch is not removed when triggered.
+
+    .. attribute:: PERSISTENT_RECURSIVE
+
+        The watch is not removed when triggered, and applies to all
+        paths underneath the supplied path as well.
+    """
+
+    PERSISTENT = 0
+    PERSISTENT_RECURSIVE = 1
+
+
+class WatcherType(IntEnum):
+    """Watcher types for use with
+    :meth:`~kazoo.client.KazooClient.remove_all_watches`
+
+    .. attribute:: CHILDREN
+
+        Child watches.
+
+    .. attribute:: DATA
+
+        Data watches.
+
+    .. attribute:: ANY
+
+        Any type of watch (child, data, persistent, or persistent
+        recursive).
+
+    """
+
+    CHILDREN = 1
+    DATA = 2
+    ANY = 3

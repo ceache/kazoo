@@ -368,4 +368,5 @@ class LockingQueue(BaseQueue):
                 "{path}/{id}".format(path=self._lock_path, id=id_)
             )
             return None
+        assert value is not None
         return (id_, value)
