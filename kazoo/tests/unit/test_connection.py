@@ -170,7 +170,11 @@ class TestPersistentWatchEvents:
         ]
 
     def test_child_event_triggers_persistent_watcher(self) -> None:
-        from kazoo.protocol.serialization import int_int_struct, write_string
+        from kazoo.protocol.serialization import int_int_struct, int_struct
+
+        def write_string(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return int_struct.pack(len(b)) + b
 
         client = Mock()
         client._stopped.is_set.return_value = False
@@ -203,7 +207,11 @@ class TestPersistentWatchEvents:
     def test_created_event_triggers_persistent_and_recursive_watchers(
         self,
     ) -> None:
-        from kazoo.protocol.serialization import int_int_struct, write_string
+        from kazoo.protocol.serialization import int_int_struct, int_struct
+
+        def write_string(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return int_struct.pack(len(b)) + b
 
         client = Mock()
         client._stopped.is_set.return_value = False
@@ -237,7 +245,11 @@ class TestPersistentWatchEvents:
     def test_changed_event_triggers_persistent_and_recursive_watchers(
         self,
     ) -> None:
-        from kazoo.protocol.serialization import int_int_struct, write_string
+        from kazoo.protocol.serialization import int_int_struct, int_struct
+
+        def write_string(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return int_struct.pack(len(b)) + b
 
         client = Mock()
         client._stopped.is_set.return_value = False
@@ -263,7 +275,11 @@ class TestPersistentWatchEvents:
         assert client._persistent_recursive_watchers["/a"] == [w_rec]
 
     def test_deleted_event_triggers_all_watchers(self) -> None:
-        from kazoo.protocol.serialization import int_int_struct, write_string
+        from kazoo.protocol.serialization import int_int_struct, int_struct
+
+        def write_string(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return int_struct.pack(len(b)) + b
 
         client = Mock()
         client._stopped.is_set.return_value = False
@@ -295,7 +311,11 @@ class TestPersistentWatchEvents:
         """Test that watch events dispatched via ConnectionHandler include the
         zxid.
         """
-        from kazoo.protocol.serialization import int_int_struct, write_string
+        from kazoo.protocol.serialization import int_int_struct, int_struct
+
+        def write_string(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return int_struct.pack(len(b)) + b
 
         client = Mock()
         client._stopped.is_set.return_value = False
@@ -323,7 +343,11 @@ class TestPersistentWatchEvents:
         """Test that ConnectionHandler dispatches zxid to persistent and
         persistent recursive watchers.
         """
-        from kazoo.protocol.serialization import int_int_struct, write_string
+        from kazoo.protocol.serialization import int_int_struct, int_struct
+
+        def write_string(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return int_struct.pack(len(b)) + b
 
         client = Mock()
         client._stopped.is_set.return_value = False
@@ -416,7 +440,7 @@ class TestConnectionHandlerWatchRegistration:
 
         connection = ConnectionHandler(client, KazooRetry())
         header = ReplyHeader(xid=1, zxid=10, err=0)
-        connection._read_response(header, b"", 0)
+        connection._read_response(header, b"\x00\x00\x00\x00", 0)
 
         assert client._persistent_watchers["/a"] == {w}
         assert len(client._persistent_recursive_watchers) == 0
@@ -440,7 +464,7 @@ class TestConnectionHandlerWatchRegistration:
 
         connection = ConnectionHandler(client, KazooRetry())
         header = ReplyHeader(xid=1, zxid=10, err=0)
-        connection._read_response(header, b"", 0)
+        connection._read_response(header, b"\x00\x00\x00\x00", 0)
 
         assert client._persistent_recursive_watchers["/a"] == {w}
         assert len(client._persistent_watchers) == 0
@@ -534,7 +558,7 @@ class TestConnectionHandlerWatchRegistration:
         connection = ConnectionHandler(client, KazooRetry())
         header = ReplyHeader(xid=1, zxid=10, err=0)
         with pytest.raises(ValueError, match="Unexpected AddWatchMode: 999"):
-            connection._read_response(header, b"", 0)
+            connection._read_response(header, b"\x00\x00\x00\x00", 0)
 
     def test_read_response_remove_watches_unexpected_type(self) -> None:
         from collections import deque

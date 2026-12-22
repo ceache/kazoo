@@ -36,11 +36,10 @@ from kazoo.protocol.serialization import (
     GetChildren,
     GetChildren2,
     Ping,
-    PingInstance,
     RemoveWatches,
     ReplyHeader,
     Transaction,
-    Watch,
+    WatchPacket,
     int_struct,
 )
 from kazoo.protocol.states import (
@@ -388,11 +387,7 @@ class ConnectionHandler:
 
         if hasattr(request, "deserialize"):
             try:
-                # This is a bit of an annoying ignore as I've just done a
-                # hasattr...
-                obj, _ = request.deserialize(  # type: ignore[union-attr]
-                    msg, 0
-                )
+                obj, _ = request.deserialize(msg, 0)
             except Exception:
                 self.logger.exception(
                     "Exception raised during deserialization of request: %s",
@@ -484,7 +479,7 @@ class ConnectionHandler:
         zxid: int = WatchedEvent.NO_ZXID,
     ) -> None:
         client = self.client
-        watch, offset = Watch.deserialize(buffer, offset)
+        watch, offset = WatchPacket.deserialize(zxid, buffer, offset)
         path = watch.path
 
         self.logger.debug("Received EVENT: %s", watch)
@@ -560,7 +555,7 @@ class ConnectionHandler:
                 response = None
             else:
                 try:
-                    response = request.deserialize(buffer, offset)
+                    response, _ = request.deserialize(buffer, offset)
                 except Exception as exc:
                     self.logger.exception(
                         "Exception raised during deserialization "
@@ -697,7 +692,7 @@ class ConnectionHandler:
 
     def _send_ping(self, connect_timeout: float) -> None:
         self.ping_outstanding.set()
-        self._submit(PingInstance, connect_timeout, PING_XID)
+        self._submit(Ping(), connect_timeout, PING_XID)
 
         # Determine if we need to check for a r/w server
         if self._ro_mode:
@@ -954,7 +949,7 @@ class ConnectionHandler:
             client._session_timeout,
             client._session_id or 0,
             client._session_passwd,
-            client.read_only,
+            bool(client.read_only),
         )
 
         connect_result, zxid = self._invoke(
