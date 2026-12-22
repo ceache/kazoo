@@ -47,6 +47,8 @@ Private API
 
 .. autoexception:: DataInconsistency
 
+.. autoexception:: InvalidStateTransitionError
+
 .. autoexception:: MarshallingError
 
 .. autoexception:: NoAuthError
@@ -56,6 +58,8 @@ Private API
 .. autoexception:: InvalidCallbackError
 
 .. autoexception:: OperationTimeoutError
+
+.. autoexception:: ReplyTooLargeError
 
 .. autoexception:: RolledBackError
 

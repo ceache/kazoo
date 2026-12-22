@@ -613,7 +613,7 @@ class TestClient:
         client = zkclient
         client.create("/1", acl=[])
         acls, stat = client.get_acls("/1")
-        assert acls == OPEN_ACL_UNSAFE
+        assert acls == list(OPEN_ACL_UNSAFE)
 
     def test_version_no_connection(self, zkclient):
         zkclient.stop()

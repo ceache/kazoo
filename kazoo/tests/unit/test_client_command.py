@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from kazoo.client import KazooClient
-from kazoo.exceptions import ConnectionLoss, KazooException
+from kazoo.exceptions import ConnectionLoss, ReplyTooLargeError
 from kazoo.tests.unit._helpers import patch_module_time
 
 
@@ -82,7 +82,7 @@ class TestClientCommand:
                 client.handler, "create_connection", return_value=sock
             ),
             patch.object(KazooClient, "_MAX_COMMAND_RESPONSE_BYTES", 10000),
-            pytest.raises(KazooException, match="maximum size"),
+            pytest.raises(ReplyTooLargeError, match="maximum size"),
         ):
             client.command(b"stat")
         sock.close.assert_called_once()
