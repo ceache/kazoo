@@ -94,7 +94,7 @@ class ReentrantLock(Protocol):
     In python 3.14+, it's the same as Lock, which adds to the fun.
     """
 
-    def __enter__(self) -> None: ...
+    def __enter__(self) -> bool | None: ...
 
     def __exit__(
         self,
@@ -259,6 +259,8 @@ class IAsyncResult(Protocol):
         if :meth:`set_exception` was called. Otherwise `None`.
 
     """
+
+    __slots__ = ()
 
     def ready(self) -> bool:
         """Return `True` if and only if it holds a value or an
